@@ -734,7 +734,12 @@ class UnifiedLLMClient:
 
         if temperature is None:
             configured = self.config.get("llm_temperature")
+            # Whether anyone set one: a provider that refuses sampling parameters is sent none
+            # unless it was asked for (Claude, below).
+            kwargs.setdefault("temperature_set", configured is not None)
             temperature = 0.7 if configured is None else float(configured)
+        else:
+            kwargs.setdefault("temperature_set", True)
         try:
             # Acquire concurrency slot before dispatching to any provider.
             # _semaphore is None when LLM_MAX_CONCURRENT=0 (unlimited).
@@ -943,6 +948,8 @@ class UnifiedLLMClient:
         # Explicit contract: the server alone selects the model. Anything but
         # the alias is a caller error and must fail, not be silently dropped.
         model = kwargs.pop("model", None)
+        # Its options travel as JSON: this client's bookkeeping is not the server's.
+        kwargs.pop("temperature_set", None)
         if model not in (None, PROMO_MODEL):
             raise ValueError(
                 f"Promotional access cannot request model {model!r}; the server "
@@ -1112,6 +1119,7 @@ class UnifiedLLMClient:
         tool_choice = kwargs.pop('tool_choice', None)
         parallel_tool_calls = kwargs.pop('parallel_tool_calls', None)
         requested_reasoning = kwargs.pop('reasoning', None)
+        kwargs.pop('temperature_set', None)
 
         logger.debug("_call_azure: deployment=%s, response_format=%s", deployment, response_format)
 
@@ -1361,6 +1369,7 @@ class UnifiedLLMClient:
         elif tools:
             gen_kwargs["config"]["tools"] = self._normalize_tools_for_gemini(tools)
 
+        kwargs.pop("temperature_set", None)
         response = await client.aio.models.generate_content(**gen_kwargs)
         duration = time.time() - start_time
 
@@ -1505,6 +1514,7 @@ class UnifiedLLMClient:
         tool_choice = kwargs.pop('tool_choice', None)
         parallel_tool_calls = kwargs.pop('parallel_tool_calls', None)
         requested_reasoning = kwargs.pop('reasoning', None)
+        temperature_set = kwargs.pop('temperature_set', True)
         system_msg, conv_messages = native_tools.anthropic_messages(messages)
 
         model = kwargs.pop('model', None) or self.config.get('claude_model', 'claude-sonnet-4')
@@ -1514,7 +1524,6 @@ class UnifiedLLMClient:
         request_kwargs = {
             "model": model,
             "max_tokens": max_tokens,
-            "temperature": temperature,
             "messages": conv_messages
         }
         if tools:
@@ -1522,6 +1531,11 @@ class UnifiedLLMClient:
             request_kwargs["tool_choice"] = native_tools.anthropic_tool_choice(
                 tool_choice, parallel_tool_calls
             )
+
+        # Current Claude models refuse sampling parameters: a temperature is sent only when
+        # the call or LLM_TEMPERATURE set one.
+        if temperature_set:
+            request_kwargs["temperature"] = temperature
 
         # Claude's depth of thought is its effort.
         level = self._reasoning_level(model, requested_reasoning)

@@ -1387,3 +1387,24 @@ async def test_a_calls_reasoning_level_wins_on_gemini():
 
     config = fake_client.aio.models.generate_content.call_args.kwargs["config"]
     assert config.get("thinking_config") == {"thinking_level": "LOW"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("passed,configured,sent", [
+    ({}, None, None),                       # nobody set one: none is sent
+    ({}, 0.0, 0.0),                         # the deployment set one
+    ({"temperature": 0.3}, None, 0.3),      # the call set one
+])
+async def test_claude_is_sent_a_temperature_only_when_one_was_set(passed, configured, sent):
+    """Current Claude models refuse sampling parameters; an unset temperature is not invented."""
+    llm = UnifiedLLMClient.__new__(UnifiedLLMClient)
+    llm.config = {"claude_model": "claude-opus-5-5", "llm_temperature": configured}
+    llm.provider_order = [_llm_module.LLMProvider.CLAUDE]
+    llm._governor = None
+    llm._semaphore = None
+    create = MagicMock(return_value=_claude_response())
+    llm.claude_client = SimpleNamespace(messages=SimpleNamespace(create=create))
+
+    await llm.generate(messages=[{"role": "user", "content": "hi"}], max_tokens=10, **passed)
+
+    assert create.call_args.kwargs.get("temperature") == sent
