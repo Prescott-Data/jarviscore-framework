@@ -44,6 +44,9 @@ All notable changes to JarvisCore Framework are documented here. This project fo
   gateway), Claude's effort on the Anthropic provider. A call may name its own level
   (`generate(reasoning=...)`), which wins over the declared one. Undeclared models decide
   for themselves, as before.
+- A file the coder sandbox refuses to collect (a link, a hard link, a path outside the
+  workspace) is reported in `artifacts` with `"error": "Not collected: …"` and is never read,
+  instead of disappearing from the result.
 - Claude is sent a temperature only when the call or `LLM_TEMPERATURE` set one: current Claude
   models refuse sampling parameters, and an unset temperature was being sent as 0.7.
 - An output ceiling that fills a model's whole context window is refused with an error naming

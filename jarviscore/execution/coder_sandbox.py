@@ -1476,7 +1476,8 @@ class CoderSandbox:
     })
 
     def _snapshot_output(self) -> Dict[str, float]:
-        """Modification times of regular, unlinked files inside the output root."""
+        """Modification times of the files inside the output root (links included, never
+        followed: collecting refuses them and says so)."""
         import stat
 
         snapshot = {}
@@ -1484,13 +1485,14 @@ class CoderSandbox:
             self.output_dir.absolute().relative_to(self.workspace.absolute())
             self.output_dir.resolve().relative_to(self.workspace.resolve())
             if self.output_dir.is_symlink():
+                logger.warning("Output directory %s is a link; nothing in it is collected", self.output_dir)
                 return snapshot
             for path in self.output_dir.rglob("*"):
                 info = path.lstat()
-                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                if not stat.S_ISDIR(info.st_mode):
                     snapshot[str(path)] = info.st_mtime_ns
-        except (OSError, ValueError):
-            pass
+        except (OSError, ValueError) as exc:
+            logger.warning("Could not list the output directory %s: %s", self.output_dir, exc)
         return snapshot
 
     def _read_artifact(self, path: Path) -> bytes:
@@ -1548,7 +1550,14 @@ class CoderSandbox:
                 with self._open_artifact(local) as artifact:
                     size = os.fstat(artifact.fileno()).st_size
                     payload = artifact.read() if self.blob_storage is not None else None
-            except (OSError, ValueError):
+            except (OSError, ValueError) as exc:
+                # Refused (a link, a hard link, a path outside the workspace, or a platform
+                # without safe reads): reported with the reason, never read and never hidden.
+                cr.artifacts.append({
+                    "name": str(local.relative_to(self.output_dir)) if local.is_relative_to(self.output_dir) else local.name,
+                    "path": str(local), "bytes": None, "key": None,
+                    "error": f"Not collected: {exc}",
+                })
                 continue
             record: Dict[str, Any] = {
                 "name": str(local.relative_to(self.output_dir)),

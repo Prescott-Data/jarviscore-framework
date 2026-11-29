@@ -27,7 +27,11 @@ async def test_symlink_to_another_workspace_is_never_published(tmp_path):
     result = CoderResult(success=True)
     await sandbox._collect_artifacts(result, {})
     assert storage.saved == {}
-    assert result.artifacts == []
+    # Refused, and said so: the run reports the file it made and why it was not collected.
+    assert len(result.artifacts) == 1
+    refused = result.artifacts[0]
+    assert refused["name"] == "original.pdf" and refused["key"] is None and refused["bytes"] is None
+    assert refused["error"].startswith("Not collected:")
 
 
 @pytest.mark.asyncio
@@ -107,7 +111,8 @@ async def test_confined_generated_code_cannot_publish_an_external_link(tmp_path)
         f"blob_path('original.pdf').symlink_to({str(private)!r})\nresult = {{'data': 'done'}}\n"
     )
     assert result["status"] == "success"
-    assert result["artifacts"] == []
+    assert [item["key"] for item in result["artifacts"]] == [None]
+    assert result["artifacts"][0]["error"].startswith("Not collected:")
     assert storage.saved == {}
 
 
