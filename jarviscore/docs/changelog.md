@@ -35,6 +35,9 @@ All notable changes to JarvisCore Framework are documented here. This project fo
 
 ### Changed
 
+- A reasoning model's level is declared per model with `LLM_MODEL_REASONING_LEVELS`
+  and sent with every call to it (Gemini and Vertex AI). Undeclared models decide for
+  themselves, as before.
 - **What an agent sees of its own work is sized by the model, not by fixed counts.**
   The Kernel kept the last 10 exchanges and 120,000 characters of earlier results in
   view whatever the model's context held, replaced an earlier result with a pointer

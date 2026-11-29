@@ -1310,6 +1310,10 @@ class UnifiedLLMClient:
                 "max_output_tokens": max_tokens,
             },
         }
+        level = (self.config.get("llm_model_reasoning_levels") or {}).get(model_name)
+        if level:
+            # How long this model reasons is declared for it; undeclared, it decides.
+            gen_kwargs["config"]["thinking_config"] = {"thinking_level": str(level).upper()}
         tools = kwargs.get('tools', None)
         if messages is not None and native_tools.is_openai_tools(tools):
             from google.genai import types

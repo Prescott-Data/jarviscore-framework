@@ -974,6 +974,37 @@ async def test_vertex_ai_generate_returns_correct_shape():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("declared,sent", [
+    ({"gemini-2.5-flash": "low"}, {"thinking_level": "LOW"}),
+    ({"another-model": "low"}, None),
+    ({}, None),
+])
+async def test_a_models_declared_reasoning_level_is_sent_with_every_call(declared, sent):
+    """How long a reasoning model thinks is declared per model, like its output ceiling
+    and context window. An undeclared model is sent nothing and decides for itself."""
+    fake_response = MagicMock()
+    fake_response.text = "Hello"
+    fake_response.candidates = []
+    usage = MagicMock()
+    usage.prompt_token_count = usage.candidates_token_count = 1
+    usage.thoughts_token_count = 0
+    usage.total_token_count = 2
+    fake_response.usage_metadata = usage
+    fake_client = MagicMock()
+    fake_client.aio.models.generate_content = AsyncMock(return_value=fake_response)
+
+    with patch.object(_llm_module, 'GEMINI_AVAILABLE', True), \
+         patch.object(_llm_module, 'genai', create=True) as mock_genai:
+        mock_genai.Client.return_value = fake_client
+        llm = UnifiedLLMClient(config={**_vertex_config(),
+                                       "llm_model_reasoning_levels": declared})
+        await llm.generate(prompt="Hello", temperature=0.5, max_tokens=100)
+
+    config = fake_client.aio.models.generate_content.call_args.kwargs["config"]
+    assert config.get("thinking_config") == sent
+
+
+@pytest.mark.asyncio
 async def test_vertex_ai_failure_falls_back_to_next_provider():
     """When Vertex AI raises, the next provider in the chain is tried."""
     fake_vertex_client = MagicMock()
