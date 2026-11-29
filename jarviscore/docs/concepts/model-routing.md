@@ -103,6 +103,27 @@ The built-in sub-agents resolve to the following tiers by default:
 | `communicator` | task / nano | Short message drafting; fast tier is sufficient |
 | `browser` | browser | Requires a CUA or multimodal model; see below |
 
+### How Long Each Role Reasons
+
+A tier picks the model; a reasoning level picks how long that model thinks before it
+answers. Declare a model's default with `LLM_MODEL_REASONING_LEVELS`, and give a role its
+own level in its profile, beside its tier:
+
+```python
+config = {
+    "kernel_role_profiles": {
+        "communicator": {"reasoning": "low"},      # short drafting
+        "planner": {"reasoning": "high"},          # multi-step planning
+    },
+}
+```
+
+Every model call the role makes carries its level: Gemini's thinking level, the standard
+`reasoning_effort` on an OpenAI-style endpoint (Azure, or a gateway), Claude's effort. A task
+may name its own with `context["reasoning"]`, and a direct call with
+`generate(..., reasoning="low")`. A role with no level sends none, so the model's declared
+level applies; an undeclared model decides for itself.
+
 ### The Browser Tier
 
 Browser automation is the only tier with a hard model requirement: the model must be capable of processing screenshots. The `BrowserSubAgent` takes a screenshot of the page on each OODA loop turn and includes it in the prompt alongside the tool output. A text-only model cannot interpret this and will produce unreliable tool calls.

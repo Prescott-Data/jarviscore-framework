@@ -569,6 +569,12 @@ class UnifiedLLMClient:
             or None
         )
 
+    def _reasoning_level(self, model: Optional[str], requested: Optional[str] = None) -> Optional[str]:
+        """How long this call reasons: the call's own level, else the model's declared one,
+        else none (the model decides for itself)."""
+        level = requested or (self.config.get("llm_model_reasoning_levels") or {}).get(model or "")
+        return str(level).lower() if level else None
+
     def carries_native_tools(self, model: Optional[str] = None) -> bool:
         """Whether every provider this call could fall back to carries native tool calls.
 
@@ -654,6 +660,8 @@ class UnifiedLLMClient:
                 model: Override deployment name (used by kernel tier routing)
                 response_format: e.g. {"type": "json_object"} (forwarded to Azure)
                 max_completion_tokens: Alias for max_tokens (gpt-5.x naming)
+                reasoning: How long this call reasons ("low", "medium", "high");
+                    overrides the model's declared LLM_MODEL_REASONING_LEVELS entry
 
         Returns:
             {
@@ -1092,6 +1100,7 @@ class UnifiedLLMClient:
         tools = kwargs.pop('tools', None)
         tool_choice = kwargs.pop('tool_choice', None)
         parallel_tool_calls = kwargs.pop('parallel_tool_calls', None)
+        requested_reasoning = kwargs.pop('reasoning', None)
 
         logger.debug("_call_azure: deployment=%s, response_format=%s", deployment, response_format)
 
@@ -1122,6 +1131,12 @@ class UnifiedLLMClient:
                 call_kwargs["tool_choice"] = tool_choice
             if parallel_tool_calls is not None:
                 call_kwargs["parallel_tool_calls"] = parallel_tool_calls
+            # How long this model reasons is declared for it; undeclared, it decides. It is
+            # sent as the standard reasoning effort, which the endpoint (Azure, or a gateway
+            # fronting other providers) turns into the provider's own setting.
+            level = self._reasoning_level(deployment, requested_reasoning)
+            if level:
+                call_kwargs["reasoning_effort"] = level
 
             # chat.completions returns 400 "The requested operation is unsupported" for these.
             is_responses_only = _responses_only(deployment)
@@ -1141,6 +1156,8 @@ class UnifiedLLMClient:
                         resp_kwargs["tool_choice"] = tool_choice
                     if parallel_tool_calls is not None:
                         resp_kwargs["parallel_tool_calls"] = parallel_tool_calls
+                    if level:
+                        resp_kwargs["reasoning"] = {"effort": level}
                     response = await self.azure_client.responses.create(**resp_kwargs)
                 else:
                     response = await self.azure_client.chat.completions.create(**call_kwargs)
@@ -1314,10 +1331,10 @@ class UnifiedLLMClient:
                 "max_output_tokens": max_tokens,
             },
         }
-        level = (self.config.get("llm_model_reasoning_levels") or {}).get(model_name)
+        level = self._reasoning_level(model_name, kwargs.pop("reasoning", None))
         if level:
-            # How long this model reasons is declared for it; undeclared, it decides.
-            gen_kwargs["config"]["thinking_config"] = {"thinking_level": str(level).upper()}
+            # The call's level, else the model's declared one; undeclared, the model decides.
+            gen_kwargs["config"]["thinking_config"] = {"thinking_level": level.upper()}
         tools = kwargs.get('tools', None)
         if messages is not None and native_tools.is_openai_tools(tools):
             from google.genai import types
@@ -1476,6 +1493,7 @@ class UnifiedLLMClient:
         tools = kwargs.pop('tools', None)
         tool_choice = kwargs.pop('tool_choice', None)
         parallel_tool_calls = kwargs.pop('parallel_tool_calls', None)
+        requested_reasoning = kwargs.pop('reasoning', None)
         system_msg, conv_messages = native_tools.anthropic_messages(messages)
 
         model = kwargs.pop('model', None) or self.config.get('claude_model', 'claude-sonnet-4')
@@ -1493,6 +1511,11 @@ class UnifiedLLMClient:
             request_kwargs["tool_choice"] = native_tools.anthropic_tool_choice(
                 tool_choice, parallel_tool_calls
             )
+
+        # Claude's depth of thought is its effort.
+        level = self._reasoning_level(model, requested_reasoning)
+        if level:
+            request_kwargs["output_config"] = {"effort": level}
 
         # Only add system if it exists (Claude API requires it to be string or not present)
         if system_msg:

@@ -1232,6 +1232,27 @@ class TestTaskClassification:
         assert decision.metadata["routing_error"]
 
     @pytest.mark.asyncio
+    async def test_a_roles_reasoning_level_goes_with_every_call_it_makes(self, mock_llm, mock_sandbox):
+        """A role reasons as long as its profile says, like the model tier it is given: a
+        drafting role briefly, a planning role at length, on the same model."""
+        kernel = Kernel(
+            llm_client=mock_llm,
+            sandbox=mock_sandbox,
+            config={"kernel_role_profiles": {"communicator": {"reasoning": "low"}}},
+        )
+        mock_llm.responses = [_llm_response('THOUGHT: Done\nDONE: Drafted\nRESULT: {"ok": true}')]
+        output = await kernel.execute(task="Draft a short note", agent_default_role="communicator",
+                                      max_dispatches=1)
+        assert output.status == "success"
+        assert mock_llm.calls and all(call.get("reasoning") == "low" for call in mock_llm.calls)
+
+    async def test_a_role_without_a_reasoning_level_sends_none(self, mock_llm, mock_sandbox):
+        kernel = Kernel(llm_client=mock_llm, sandbox=mock_sandbox, config={})
+        mock_llm.responses = [_llm_response('THOUGHT: Done\nDONE: Drafted\nRESULT: {"ok": true}')]
+        await kernel.execute(task="Draft a short note", agent_default_role="communicator",
+                             max_dispatches=1)
+        assert mock_llm.calls and all("reasoning" not in call for call in mock_llm.calls)
+
     async def test_custom_explicit_role_uses_registered_lease_profile(self, mock_llm, mock_sandbox):
         from jarviscore.kernel.defaults.communicator import CommunicatorSubAgent
 

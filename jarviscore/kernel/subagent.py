@@ -1415,6 +1415,7 @@ class BaseSubAgent(ABC):
             messages = [{"role": "system", "content": system_prompt}]
             _thread_history(messages, self._visible(conversation_history))
             kwargs: Dict[str, Any] = {"model": model} if model else {}
+            kwargs.update(self._reasoning_option(state.context))
             if self._native_protocol:
                 instruction = (
                     f"Your execution budget is exhausted ({exhausted}). Only done is "
@@ -1545,6 +1546,13 @@ class BaseSubAgent(ABC):
     # ──────────────────────────────────────────────────────────────────────
     # OODA Loop
     # ──────────────────────────────────────────────────────────────────────
+
+    def _reasoning_option(self, context: Optional[Dict]) -> Dict[str, Any]:
+        """The reasoning level this run's calls carry: the task's own (context["reasoning"]),
+        else the role's lease; none lets the model's declared level apply."""
+        lease = getattr(getattr(self, "_cognition", None), "lease", None)
+        level = (context or {}).get("reasoning") or getattr(lease, "reasoning", None)
+        return {"reasoning": level} if level else {}
 
     async def run(
         self,
@@ -1836,6 +1844,7 @@ class BaseSubAgent(ABC):
             kwargs = {}
             if model:
                 kwargs["model"] = model
+            kwargs.update(self._reasoning_option(state.context))
             tools_by_function: Dict[str, str] = {}
             if self._native_protocol:
                 tool_specs, tools_by_function = self._native_tool_specs(state.context)

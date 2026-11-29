@@ -694,6 +694,39 @@ async def test_azure_chat_sends_the_threaded_turn_without_foreign_keys():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("declared,sent", [
+    ({"gemini-4-hydrogen": "low"}, "low"),
+    ({"another-model": "low"}, None),
+    ({}, None),
+])
+async def test_a_declared_reasoning_level_goes_with_every_openai_style_call(declared, sent):
+    """A model reached through an OpenAI-style endpoint (Azure, or a gateway that fronts
+    Gemini, Claude and others) is sent its declared level as the standard reasoning effort;
+    the endpoint turns it into the provider's own setting. Undeclared, nothing is sent."""
+    llm = _bare_client(azure_deployment="gemini-4-hydrogen", llm_model_reasoning_levels=declared)
+    create = AsyncMock(return_value=_fake_azure_response("ok"))
+    llm.azure_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+
+    await llm._call_azure([{"role": "user", "content": "hello"}], 0.0, 10)
+
+    assert create.await_args.kwargs.get("reasoning_effort") == sent
+
+
+@pytest.mark.asyncio
+async def test_a_declared_reasoning_level_goes_with_a_responses_call():
+    llm = _bare_client(azure_deployment="gpt-5.1-codex",
+                       llm_model_reasoning_levels={"gpt-5.1-codex": "medium"})
+    response = SimpleNamespace(output_text="ok", output=[], status="completed",
+                               usage=SimpleNamespace(input_tokens=1, output_tokens=1, total_tokens=2))
+    create = AsyncMock(return_value=response)
+    llm.azure_client = SimpleNamespace(responses=SimpleNamespace(create=create))
+
+    await llm._call_azure([{"role": "user", "content": "hello"}], 0.0, 10)
+
+    assert create.await_args.kwargs.get("reasoning") == {"effort": "medium"}
+
+
+@pytest.mark.asyncio
 async def test_azure_responses_carries_function_calls_and_their_outputs():
     llm = _bare_client(azure_deployment="gpt-5.1-codex")
     response = SimpleNamespace(
@@ -1290,3 +1323,66 @@ async def test_an_unreachable_provider_is_a_resumable_interruption_not_a_failure
             assert isinstance(raised.value, WorkflowBudgetExceeded)
             assert raised.value.recoverable
         assert raised.value.__cause__ is error
+
+
+# ── A call may name its own reasoning level ────────────────────────────────────
+
+def _claude_response():
+    return SimpleNamespace(content=[SimpleNamespace(type="text", text="ok")],
+                           usage=SimpleNamespace(input_tokens=1, output_tokens=1),
+                           stop_reason="end_turn", stop_sequence=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("declared,requested,sent", [
+    ({"claude-opus-5-5": "medium"}, None, {"effort": "medium"}),
+    ({"claude-opus-5-5": "medium"}, "low", {"effort": "low"}),
+    ({}, "high", {"effort": "high"}),
+    ({}, None, None),
+])
+async def test_claude_is_sent_the_calls_reasoning_level_as_its_effort(declared, requested, sent):
+    """Claude's depth of thought is its effort; the call's own level wins over the model's."""
+    llm = _bare_client(claude_model="claude-opus-5-5", llm_model_reasoning_levels=declared)
+    create = MagicMock(return_value=_claude_response())
+    llm.claude_client = SimpleNamespace(messages=SimpleNamespace(create=create))
+
+    await llm._call_claude([{"role": "user", "content": "hi"}], 0.0, 10,
+                           **({"reasoning": requested} if requested else {}))
+
+    assert create.call_args.kwargs.get("output_config") == sent
+
+
+@pytest.mark.asyncio
+async def test_a_calls_reasoning_level_wins_on_openai_style_endpoints():
+    llm = _bare_client(azure_deployment="gemini-4-hydrogen",
+                       llm_model_reasoning_levels={"gemini-4-hydrogen": "medium"})
+    create = AsyncMock(return_value=_fake_azure_response("ok"))
+    llm.azure_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+
+    await llm._call_azure([{"role": "user", "content": "hi"}], 0.0, 10, reasoning="low")
+
+    assert create.await_args.kwargs.get("reasoning_effort") == "low"
+
+
+@pytest.mark.asyncio
+async def test_a_calls_reasoning_level_wins_on_gemini():
+    fake_response = MagicMock()
+    fake_response.text = "Hello"
+    fake_response.candidates = []
+    usage = MagicMock()
+    usage.prompt_token_count = usage.candidates_token_count = 1
+    usage.thoughts_token_count = 0
+    usage.total_token_count = 2
+    fake_response.usage_metadata = usage
+    fake_client = MagicMock()
+    fake_client.aio.models.generate_content = AsyncMock(return_value=fake_response)
+
+    with patch.object(_llm_module, 'GEMINI_AVAILABLE', True), \
+         patch.object(_llm_module, 'genai', create=True) as mock_genai:
+        mock_genai.Client.return_value = fake_client
+        llm = UnifiedLLMClient(config={**_vertex_config(),
+                                       "llm_model_reasoning_levels": {"gemini-2.5-flash": "medium"}})
+        await llm.generate(prompt="Hello", max_tokens=100, reasoning="low")
+
+    config = fake_client.aio.models.generate_content.call_args.kwargs["config"]
+    assert config.get("thinking_config") == {"thinking_level": "LOW"}

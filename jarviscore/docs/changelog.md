@@ -39,8 +39,14 @@ All notable changes to JarvisCore Framework are documented here. This project fo
   turns do, uses it. Before, the setting was documented but never read and those calls
   sampled at 0.7.
 - A reasoning model's level is declared per model with `LLM_MODEL_REASONING_LEVELS`
-  and sent with every call to it (Gemini and Vertex AI). Undeclared models decide for
-  themselves, as before.
+  and sent with every call to it: Gemini's thinking level on the Gemini and Vertex AI
+  providers, the standard reasoning effort on an OpenAI-style endpoint (Azure or a
+  gateway), Claude's effort on the Anthropic provider. A call may name its own level
+  (`generate(reasoning=...)`), which wins over the declared one. Undeclared models decide
+  for themselves, as before.
+- A role's profile may carry a reasoning level (`kernel_role_profiles[role]["reasoning"]`),
+  sent with every call the role makes, the way it carries a model tier; a task may name its
+  own with `context["reasoning"]`.
 - **What an agent sees of its own work is sized by the model, not by fixed counts.**
   The Kernel kept the last 10 exchanges and 120,000 characters of earlier results in
   view whatever the model's context held, replaced an earlier result with a pointer
