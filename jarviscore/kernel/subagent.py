@@ -141,11 +141,24 @@ def _retain_turn_result(internal_variables: Dict[str, Any], turn: int, text: str
         )
 
 
+def _turn_start(conversation_history: list, start: int) -> int:
+    """Where a kept part of the history may begin: never part-way through a parallel turn,
+    since Gemini signs only a turn's first call and refuses its others sent back alone."""
+    start = max(0, start)
+    while start > 0 and conversation_history[start].get("native_turn") and (
+        conversation_history[start]["native_turn"]
+        == conversation_history[start - 1].get("native_turn")
+    ):
+        start -= 1
+    return start
+
+
 def _checkpoint(state: KernelState, conversation_history: list) -> str:
     """The step state with the agent's recent exchanges; images stay as their receipts."""
+    start = _turn_start(conversation_history, len(conversation_history) - _CONVERSATION_WINDOW)
     state.conversation = [
         {key: value for key, value in entry.items() if key != "images"}
-        for entry in conversation_history[-_CONVERSATION_WINDOW:]
+        for entry in conversation_history[start:]
     ]
     return state.model_dump_json()
 
@@ -200,7 +213,8 @@ def _in_view(conversation_history: list) -> list:
     excess = len(conversation_history) - _CONVERSATION_WINDOW
     if excess <= 0:
         return list(conversation_history)
-    return conversation_history[excess // _WINDOW_SLIDE * _WINDOW_SLIDE:]
+    return conversation_history[_turn_start(conversation_history,
+                                            excess // _WINDOW_SLIDE * _WINDOW_SLIDE):]
 
 
 def _leaves_view_soon(conversation_history: list) -> bool:
@@ -248,6 +262,7 @@ def _thread_history(messages: List[Dict[str, Any]], conversation_history: list) 
             observation = recent[i]["reference"]
         carried += len(observation)
         shown[i] = observation
+    open_turn, open_message, open_results = None, None, 0
     for hist_entry, observation in zip(recent, shown):
         if hist_entry.get("lead"):
             messages.append({"role": "user", "content": hist_entry["lead"]})
@@ -260,16 +275,35 @@ def _thread_history(messages: List[Dict[str, Any]], conversation_history: list) 
                 "content": multimodal.with_images(observation, images),
             })
             continue
-        messages.append({
+        tool_call = {
+            "id": call["id"],
+            "type": "function",
+            "function": {"name": call["name"], "arguments": call["arguments"]},
+            **({"signature": call["signature"]} if call.get("signature") else {}),
+        }
+        turn = hist_entry.get("native_turn")
+        if turn and not hist_entry.get("lead") and turn == open_turn:
+            # Another call of the same assistant turn (a parallel call): it belongs in that
+            # turn's message, before the results. Gemini signs only the turn's first call.
+            open_message["tool_calls"].append(tool_call)
+            insert = open_results
+            messages.insert(insert, {"role": "tool", "tool_call_id": call["id"],
+                                     "content": observation})
+            open_results += 1
+            if images:
+                messages.append({
+                    "role": "user",
+                    "content": multimodal.with_images(f"Images returned by {call['name']}:", images),
+                })
+            continue
+        open_message = {
             "role": "assistant",
             "content": hist_entry["assistant"] or None,
-            "tool_calls": [{
-                "id": call["id"],
-                "type": "function",
-                "function": {"name": call["name"], "arguments": call["arguments"]},
-                **({"signature": call["signature"]} if call.get("signature") else {}),
-            }],
-        })
+            "tool_calls": [tool_call],
+        }
+        messages.append(open_message)
+        open_turn = turn
+        open_results = len(messages) + 1
         messages.append({
             "role": "tool",
             "tool_call_id": call["id"],
@@ -1065,6 +1099,10 @@ class BaseSubAgent(ABC):
             BaseSubAgent._parse_native_call(call, content if index == 0 else "", tools_by_function)
             for index, call in enumerate(actions)
         ]
+        # The reply's calls are one assistant turn; history replays them together.
+        native_turn = os.urandom(8).hex()
+        for action in parsed:
+            action["native_turn"] = native_turn
         first = parsed[0]
         if first["type"] == "tool" and len(parsed) > 1:
             first["more_calls"] = parsed[1:]
@@ -2216,6 +2254,7 @@ class BaseSubAgent(ABC):
                     "observation": observation,
                     "images": observed_images,
                     "tool_call": native_call,
+                    "native_turn": parsed.get("native_turn"),
                     "receipt_id": tool_receipt.receipt_id,
                     "perception": tool_name in self.perception_tools,
                     "superseded": (

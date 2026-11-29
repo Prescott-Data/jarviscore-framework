@@ -788,10 +788,11 @@ async def test_genai_carries_function_calls_with_their_signatures():
     call_part = contents[1].parts[0]
     assert call_part.function_call.name == "search" and call_part.function_call.id == "call_1"
     assert call_part.thought_signature == b"signature"
-    response_part = contents[2].parts[0]
+    # A turn's text precedes its function responses: Vertex refuses text after them.
+    assert contents[2].parts[0].text == "next turn"
+    response_part = contents[2].parts[1]
     assert response_part.function_response.name == "search"
     assert response_part.function_response.response == {"output": "revenue was 5"}
-    assert contents[2].parts[1].text == "next turn"
 
     (call,) = result["tool_calls"]
     assert call["name"] == "search" and call["arguments"] == '{"query": "profit"}'
