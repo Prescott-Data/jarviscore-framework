@@ -3107,11 +3107,24 @@ class Mesh:
         this work's result anyway, so continuing only spends tokens and tool calls.
         """
         interval = max(0.1, lease_seconds / 3)
+        renewed = time.monotonic()
         while True:
             await asyncio.sleep(interval)
-            if not self._redis_store.renew_step_claim(
-                workflow_id, step_id, claim_id, lease_seconds
-            ):
+            try:
+                held = self._redis_store.renew_step_claim(
+                    workflow_id, step_id, claim_id, lease_seconds
+                )
+            except Exception as exc:
+                # The store did not answer, so the claim may still be ours: try again next
+                # beat, and give the work up only once the lease has run out unrenewed.
+                held = time.monotonic() - renewed < lease_seconds
+                self._logger.warning(
+                    "Claim renewal for %s/%s failed: %s", workflow_id, step_id, exc
+                )
+            else:
+                if held:
+                    renewed = time.monotonic()
+            if not held:
                 if lease_lost is not None:
                     lease_lost.set()
                 if work is not None and not work.done():
