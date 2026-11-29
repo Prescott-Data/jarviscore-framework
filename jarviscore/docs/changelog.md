@@ -35,6 +35,9 @@ All notable changes to JarvisCore Framework are documented here. This project fo
 
 ### Changed
 
+- `LLM_TEMPERATURE` is now applied: a call that names no temperature, as an agent's
+  turns do, uses it. Before, the setting was documented but never read and those calls
+  sampled at 0.7.
 - A reasoning model's level is declared per model with `LLM_MODEL_REASONING_LEVELS`
   and sent with every call to it (Gemini and Vertex AI). Undeclared models decide for
   themselves, as before.

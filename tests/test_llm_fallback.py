@@ -1005,6 +1005,36 @@ async def test_a_models_declared_reasoning_level_is_sent_with_every_call(declare
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("configured,passed,sent", [
+    ({"llm_temperature": 0.0}, {}, 0.0),          # the deployment's setting, when a call names none
+    ({"llm_temperature": 0.0}, {"temperature": 0.4}, 0.4),  # a call that names one keeps it
+    ({}, {}, 0.7),                                # undeclared: the documented default
+])
+async def test_a_call_that_names_no_temperature_uses_the_configured_one(configured, passed, sent):
+    """LLM_TEMPERATURE is the sampling temperature for every call that does not set its
+    own: an agent's turns are as repeatable as the deployment declares."""
+    fake_response = MagicMock()
+    fake_response.text = "Hello"
+    fake_response.candidates = []
+    usage = MagicMock()
+    usage.prompt_token_count = usage.candidates_token_count = 1
+    usage.thoughts_token_count = 0
+    usage.total_token_count = 2
+    fake_response.usage_metadata = usage
+    fake_client = MagicMock()
+    fake_client.aio.models.generate_content = AsyncMock(return_value=fake_response)
+
+    with patch.object(_llm_module, 'GEMINI_AVAILABLE', True), \
+         patch.object(_llm_module, 'genai', create=True) as mock_genai:
+        mock_genai.Client.return_value = fake_client
+        llm = UnifiedLLMClient(config={**_vertex_config(), **configured})
+        await llm.generate(prompt="Hello", max_tokens=100, **passed)
+
+    config = fake_client.aio.models.generate_content.call_args.kwargs["config"]
+    assert config["temperature"] == sent
+
+
+@pytest.mark.asyncio
 async def test_vertex_ai_failure_falls_back_to_next_provider():
     """When Vertex AI raises, the next provider in the chain is tried."""
     fake_vertex_client = MagicMock()

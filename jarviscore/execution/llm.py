@@ -637,7 +637,7 @@ class UnifiedLLMClient:
         self,
         prompt: Optional[str] = None,
         messages: Optional[List[Dict]] = None,
-        temperature: float = 0.7,
+        temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         **kwargs
     ) -> Dict[str, Any]:
@@ -647,7 +647,8 @@ class UnifiedLLMClient:
         Args:
             prompt: Text prompt (if messages not provided)
             messages: OpenAI-style message list [{"role": "user", "content": "..."}]
-            temperature: Sampling temperature (0-1)
+            temperature: Sampling temperature (0-1); the configured LLM_TEMPERATURE
+                when the call names none
             max_tokens: Maximum tokens to generate
             **kwargs: Additional provider-specific options
                 model: Override deployment name (used by kernel tier routing)
@@ -712,6 +713,9 @@ class UnifiedLLMClient:
                 budget_account.release(reservation_id)
             raise
 
+        if temperature is None:
+            configured = self.config.get("llm_temperature")
+            temperature = 0.7 if configured is None else float(configured)
         try:
             # Acquire concurrency slot before dispatching to any provider.
             # _semaphore is None when LLM_MAX_CONCURRENT=0 (unlimited).
