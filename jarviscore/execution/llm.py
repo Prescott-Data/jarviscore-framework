@@ -493,7 +493,9 @@ class UnifiedLLMClient:
             gemini_key = self.config.get('gemini_api_key')
             if gemini_key:
                 try:
-                    self.gemini_client = genai.Client(api_key=gemini_key)
+                    self.gemini_client = genai.Client(
+                        api_key=gemini_key, http_options=self._google_http_options()
+                    )
                     self.gemini_model = self.config.get('gemini_model', 'gemini-2.0-flash')
                     self.provider_order.append(LLMProvider.GEMINI)
                     logger.info(f"✓ Gemini provider available: {self.gemini_model}")
@@ -510,6 +512,7 @@ class UnifiedLLMClient:
                         vertexai=True,
                         project=vertex_project,
                         location=self.config.get('vertex_ai_location', 'us-central1'),
+                        http_options=self._google_http_options(),
                     )
                     self.vertex_ai_model = self.config.get('vertex_ai_model', 'gemini-2.5-flash')
                     self.provider_order.append(LLMProvider.VERTEX_AI)
@@ -837,6 +840,18 @@ class UnifiedLLMClient:
         if is_provider_outage(last_error):
             raise ProviderUnavailable(message) from last_error
         raise RuntimeError(message) from last_error
+
+    def _google_http_options(self):
+        """The call timeout for the google-genai clients, which wait without limit by default.
+
+        A request the provider or the network stalls then ends as a timeout, which is an
+        outage the work resumes from, instead of holding a turn for as long as the
+        connection stays half-open.
+        """
+        from google.genai import types
+
+        # google-genai counts the timeout in milliseconds.
+        return types.HttpOptions(timeout=int(float(self.config.get("llm_timeout", 120)) * 1000))
 
     @staticmethod
     def _is_rate_limit(error: BaseException) -> bool:

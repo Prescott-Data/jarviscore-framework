@@ -893,10 +893,13 @@ def test_vertex_ai_provider_detected():
         )
         assert llm.vertex_ai_client is fake_client
         assert llm.vertex_ai_model == 'gemini-2.5-flash'
+        from google.genai import types
+
         mock_genai.Client.assert_called_once_with(
             vertexai=True,
             project='test-gcp-project',
             location='us-central1',
+            http_options=types.HttpOptions(timeout=120_000),
         )
 
 
