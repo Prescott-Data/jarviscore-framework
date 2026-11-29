@@ -368,12 +368,20 @@ def _json_schema_for(annotation: Any) -> Dict[str, Any]:
         return {"enum": values, **({"type": kinds.pop()} if len(kinds) == 1 else {})}
     if origin in (Union, types.UnionType):
         options = [arg for arg in typing.get_args(annotation) if arg is not type(None)]
-        return _json_schema_for(options[0]) if len(options) == 1 else {}
+        if len(options) == 1:
+            return _json_schema_for(options[0])
+        # Several accepted types are each named; if one cannot be described, anything goes.
+        described = [_json_schema_for(option) for option in options]
+        return {"anyOf": described} if described and all(described) else {}
     base = origin or annotation
     if base in _JSON_SCALARS:
         return {"type": _JSON_SCALARS[base]}
     if base in (list, tuple, set, frozenset):
-        return {"type": "array", "items": {}}
+        # The element type is part of the argument: a provider that needs typed schemas
+        # otherwise reads the items as objects, and the model sends empty ones.
+        elements = [arg for arg in typing.get_args(annotation) if arg is not Ellipsis]
+        return {"type": "array",
+                "items": _json_schema_for(elements[0]) if len(elements) == 1 else {}}
     if base is dict:
         return {"type": "object"}
     return {}
