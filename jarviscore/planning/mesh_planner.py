@@ -20,8 +20,8 @@ WORKSPACE_RULE = (
     "- when PUBLIC CONTEXT has a source_snapshot, each step gets its own copy of those files. "
     "Reading, searching, building, testing and editing them calls no provider and names no "
     "system: a step that changes the files uses effect `propose` (its changes are proposed "
-    "for people to review, never written anywhere), and one that only inspects them uses "
-    "`read`. Its task names the files to change and the change to make in them; it never "
+    "for people to review, never written anywhere). Its task names the files to change "
+    "and the change to make in them; it never "
     "asks for the new content to be returned as text. Only publishing the files to a "
     "provider is a `write` to that provider."
 )
