@@ -1337,11 +1337,12 @@ def _claude_response():
 @pytest.mark.parametrize("declared,requested,sent", [
     ({"claude-opus-5-5": "medium"}, None, {"effort": "medium"}),
     ({"claude-opus-5-5": "medium"}, "low", {"effort": "low"}),
-    ({}, "high", {"effort": "high"}),
+    ({}, "high", None),  # a model not declared to take a level is never sent one
     ({}, None, None),
 ])
 async def test_claude_is_sent_the_calls_reasoning_level_as_its_effort(declared, requested, sent):
-    """Claude's depth of thought is its effort; the call's own level wins over the model's."""
+    """Claude's depth of thought is its effort; the call's own level wins over the model's,
+    and only a model declared to take a level is sent one."""
     llm = _bare_client(claude_model="claude-opus-5-5", llm_model_reasoning_levels=declared)
     create = MagicMock(return_value=_claude_response())
     llm.claude_client = SimpleNamespace(messages=SimpleNamespace(create=create))

@@ -128,3 +128,19 @@ def test_a_models_context_is_declared_like_its_output_limit():
     llm.provider_order = []
     assert llm.context_window("gemini-big") == 1_000_000
     assert llm.context_window("some-other-model") == 128_000
+
+
+def test_an_output_ceiling_that_fills_the_whole_context_is_refused_out_loud():
+    """Nothing would be left for the agent's own work; it would see only its newest turn."""
+    import pytest
+
+    class Agent(BaseSubAgent):
+        def get_system_prompt(self):
+            return "x"
+
+        def setup_tools(self):
+            pass
+
+    agent = Agent("a", "reader", Client(window=128_000, output=128_000))
+    with pytest.raises(ValueError, match="LLM_MODEL_CONTEXT_WINDOWS"):
+        agent._view_budget("gpt-5.2-chat")

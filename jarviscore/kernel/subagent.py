@@ -2659,7 +2659,14 @@ class BaseSubAgent(ABC):
             output = int(allowance(model)) if callable(allowance) else 0
         except Exception:  # noqa: BLE001 - a client that cannot say is an undeclared model
             context, output = UNDECLARED_CONTEXT_WINDOW, 0
-        return max(1, int((context - output) * self.context_share))
+        if output >= context:
+            raise ValueError(
+                f"The output ceiling of {model or 'the model'} ({output} tokens) fills its whole "
+                f"context window ({context}), leaving nothing for the agent's own work. Declare "
+                "its real window in LLM_MODEL_CONTEXT_WINDOWS, or a lower ceiling in "
+                "LLM_MODEL_OUTPUT_LIMITS."
+            )
+        return int((context - output) * self.context_share)
 
     def _visible(self, conversation_history: list) -> list:
         """The exchanges in the agent's view this turn (see ``_view``)."""

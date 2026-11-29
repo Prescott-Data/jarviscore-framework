@@ -122,7 +122,8 @@ Every model call the role makes carries its level: Gemini's thinking level, the 
 `reasoning_effort` on an OpenAI-style endpoint (Azure, or a gateway), Claude's effort. A task
 may name its own with `context["reasoning"]`, and a direct call with
 `generate(..., reasoning="low")`. A role with no level sends none, so the model's declared
-level applies; an undeclared model decides for itself.
+level applies. Only a model declared in `LLM_MODEL_REASONING_LEVELS` takes a level: a role's
+or call's level asked of any other model is left out, since the model would refuse it, and logged.
 
 ### The Browser Tier
 

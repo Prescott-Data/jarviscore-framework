@@ -44,6 +44,10 @@ All notable changes to JarvisCore Framework are documented here. This project fo
   gateway), Claude's effort on the Anthropic provider. A call may name its own level
   (`generate(reasoning=...)`), which wins over the declared one. Undeclared models decide
   for themselves, as before.
+- An output ceiling that fills a model's whole context window is refused with an error naming
+  `LLM_MODEL_CONTEXT_WINDOWS`, instead of leaving the agent a view of one token.
+- A tool argument typed as a list keeps its element type in the schema, and one that accepts
+  several types names each (`anyOf`).
 - A role's profile may carry a reasoning level (`kernel_role_profiles[role]["reasoning"]`),
   sent with every call the role makes, the way it carries a model tier; a task may name its
   own with `context["reasoning"]`.

@@ -570,9 +570,20 @@ class UnifiedLLMClient:
         )
 
     def _reasoning_level(self, model: Optional[str], requested: Optional[str] = None) -> Optional[str]:
-        """How long this call reasons: the call's own level, else the model's declared one,
-        else none (the model decides for itself)."""
-        level = requested or (self.config.get("llm_model_reasoning_levels") or {}).get(model or "")
+        """How long this call reasons: the call's own level, else the model's declared one.
+
+        Only a model declared in LLM_MODEL_REASONING_LEVELS takes a level: a model that does
+        not would refuse the request, so a level asked of it is left out and logged once."""
+        declared = self.config.get("llm_model_reasoning_levels") or {}
+        if (model or "") not in declared:
+            if requested:
+                noted = self.__dict__.setdefault("_undeclared_reasoning", set())
+                if model not in noted:
+                    noted.add(model)
+                    logger.info("Reasoning level %r not sent to %s: it is not declared in "
+                                "LLM_MODEL_REASONING_LEVELS", requested, model)
+            return None
+        level = requested or declared[model or ""]
         return str(level).lower() if level else None
 
     def carries_native_tools(self, model: Optional[str] = None) -> bool:
