@@ -822,10 +822,12 @@ class UnifiedLLMClient:
                 "GEMINI_API_KEY, or LLM_ENDPOINT for vLLM); `jarviscore check` "
                 "shows what is set."
             )
+        # The provider's own error is the cause, so callers can tell an outage (retry later)
+        # from a request the provider refused.
         raise RuntimeError(
             f"All LLM providers failed. Last error: {last_error}\n"
             f"Tried: {[p.value for p in self.provider_order]}"
-        )
+        ) from last_error
 
     @staticmethod
     def _is_rate_limit(error: BaseException) -> bool:

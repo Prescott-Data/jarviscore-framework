@@ -1177,3 +1177,17 @@ async def test_with_no_provider_configured_the_error_says_what_to_set():
     with pytest.raises(RuntimeError, match="No LLM provider is configured") as raised:
         await llm._generate_inner([{"role": "user", "content": "hi"}], 0.0, 100)
     assert "AZURE_API_KEY" in str(raised.value) and "jarviscore check" in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_when_every_provider_fails_the_last_provider_error_is_the_cause():
+    """Callers decide whether to retry later (outage) or give up (bad request) from the
+    provider's own error, so the summary error must carry it rather than only its text."""
+    llm = UnifiedLLMClient.__new__(UnifiedLLMClient)
+    llm.config = {"llm_max_retries_429": 0}
+    llm.provider_order = [LLMProvider.AZURE]
+    outage = ConnectionError("Connection error.")
+    llm._dispatch = AsyncMock(side_effect=outage)
+    with pytest.raises(RuntimeError, match="All LLM providers failed") as raised:
+        await llm._generate_inner([{"role": "user", "content": "hi"}], 0.0, 10)
+    assert raised.value.__cause__ is outage
