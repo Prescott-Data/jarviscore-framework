@@ -197,16 +197,13 @@ serialized value (not a guessed substring or a blanket provider grant), for exam
 the selected header values in `OnBehalfOf` scope terms. Native shipped atoms and model-code
 calls reach the same check before credential lookup. Decision records name the field and
 outcome, not its value. This adds no credential access to model tools and does not relax the
-existing restrictions on model-written mutations or unreviewed POST operations. See
-`tests/test_scope_headers.py` for effective-header, duplicate-value, shipped POST and model
-GET refusal-before-credentials regressions.
+existing restrictions on model-written mutations or unreviewed POST operations.
 
 Provider-wide endpoint limits can check `request_path` against exact full paths supplied
 in the person's scope terms. Unlike `path.<variable>`, this does not depend on a matching
 path template. A requirement matching the provider alone therefore holds every endpoint,
 including otherwise unmatched or legacy routes, to the same explicit selected-resource
-allow list. It does not grant extra methods or effects. See `tests/test_scope_request_path.py`
-for allowed-path and refusal-before-credentials regressions.
+allow list. It does not grant extra methods or effects.
 
 Browser requests are intercepted, in report mode too, wherever a `sink: browser`
 requirement exists, so a refusal stops them. A page's own reads (`fetch`/XHR

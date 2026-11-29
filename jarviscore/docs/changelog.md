@@ -44,6 +44,13 @@ All notable changes to JarvisCore Framework are documented here. This project fo
   gateway), Claude's effort on the Anthropic provider. A call may name its own level
   (`generate(reasoning=...)`), which wins over the declared one. Undeclared models decide
   for themselves, as before.
+- **A provider outage pauses work instead of failing it.** When every provider is away
+  (connection error, timeout, 408/425/429/5xx/529), the step waits as `waiting_for_provider`
+  and resumes, with the wait doubling from one minute to fifteen; it does not spend the step's
+  epoch limit. `ProviderUnavailable` is the new exception. See "When the model provider is
+  away" in the goal-execution guide.
+- A `final_response_passthrough` step forwards its dependency's `result_summary` unchanged, so
+  the producer's reply is the goal's answer rather than "Task completed".
 - A file the coder sandbox refuses to collect (a link, a hard link, a path outside the
   workspace) is reported in `artifacts` with `"error": "Not collected: …"` and is never read,
   instead of disappearing from the result.
