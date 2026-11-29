@@ -1140,6 +1140,16 @@ class BaseSubAgent(ABC):
         # turn. A done sent alongside them was written before their results
         # existed, so it is not taken; the agent finishes once it has seen them.
         actions = [call for call in calls if call["name"] != _DONE_FUNCTION] or calls[:1]
+        # The same call written more than once in a reply is one request: it runs once.
+        asked, distinct = set(), []
+        for call in actions:
+            arguments = _extract_json_object(call["arguments"]) if call["arguments"].strip() else {}
+            request = (call["name"], json.dumps(arguments, sort_keys=True, default=str)
+                       if arguments is not None else call["arguments"])
+            if request not in asked:
+                asked.add(request)
+                distinct.append(call)
+        actions = distinct
         parsed = [
             BaseSubAgent._parse_native_call(call, content if index == 0 else "", tools_by_function)
             for index, call in enumerate(actions)
@@ -1151,7 +1161,7 @@ class BaseSubAgent(ABC):
         first = parsed[0]
         if first["type"] == "tool" and len(parsed) > 1:
             first["more_calls"] = parsed[1:]
-        if len(actions) < len(calls):
+        if any(call["name"] == _DONE_FUNCTION for call in calls) and actions[0]["name"] != _DONE_FUNCTION:
             first["dropped_done"] = True
         return first
 

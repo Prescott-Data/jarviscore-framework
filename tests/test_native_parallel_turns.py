@@ -129,3 +129,23 @@ def test_a_checkpoint_keeps_a_parallel_turn_whole():
     kept = _json.loads(_checkpoint(state, entries))["conversation"]
     assert kept[0]["observation"] == str(cut - 2)  # From the turn's first, signed call.
     assert kept[0]["tool_call"]["signature"] == SIGNATURE
+
+
+def test_the_same_call_repeated_in_one_reply_runs_once():
+    """A reply that asks for the same thing many times asked for it once.
+
+    Live, one reply carried 1,396 identical calls and every one was executed.
+    """
+    reply = {"content": "Reading.", "tool_calls": [
+        {"id": "c1", "name": "read_a", "arguments": '{"path": "a.md", "limit": 5}',
+         "signature": SIGNATURE},
+        {"id": "c2", "name": "read_a", "arguments": '{"limit": 5, "path": "a.md"}'},
+        {"id": "c3", "name": "read_b", "arguments": "{}"},
+        {"id": "c4", "name": "read_a", "arguments": '{"path": "a.md", "limit": 5}'},
+        {"id": "c5", "name": "read_a", "arguments": '{"path": "b.md", "limit": 5}'},
+    ]}
+    parsed = BaseSubAgent._parse_native_turn(reply, {"read_a": "read_a", "read_b": "read_b"})
+    kept = [parsed, *parsed["more_calls"]]
+    assert [action["native_call"]["id"] for action in kept] == ["c1", "c3", "c5"]
+    # The turn keeps the first call, which is the one Gemini signed.
+    assert kept[0]["native_call"]["signature"] == SIGNATURE
