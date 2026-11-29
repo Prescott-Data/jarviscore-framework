@@ -144,3 +144,22 @@ def test_an_output_ceiling_that_fills_the_whole_context_is_refused_out_loud():
     agent = Agent("a", "reader", Client(window=128_000, output=128_000))
     with pytest.raises(ValueError, match="LLM_MODEL_CONTEXT_WINDOWS"):
         agent._view_budget("gpt-5.2-chat")
+
+
+def test_a_retired_view_setting_still_set_is_named_in_a_warning(monkeypatch, caplog):
+    import logging
+
+    from jarviscore.kernel import subagent
+
+    class Agent(BaseSubAgent):
+        def get_system_prompt(self):
+            return "x"
+
+        def setup_tools(self):
+            pass
+
+    monkeypatch.setenv("SUBAGENT_THREAD_RESULT_BUDGET", "120000")
+    monkeypatch.setattr(subagent, "_retired_settings_noted", False)
+    with caplog.at_level(logging.WARNING, logger="jarviscore.kernel.subagent"):
+        Agent("a", "reader", Client(window=128_000, output=8_000))._view_budget(None)
+    assert "SUBAGENT_THREAD_RESULT_BUDGET no longer apply" in caplog.text

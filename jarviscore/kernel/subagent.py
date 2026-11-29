@@ -357,6 +357,24 @@ _WORKFLOW_CONTEXT_KEYS = (
 )
 _INVALID_FUNCTION_CHARS = re.compile(r"[^a-zA-Z0-9_-]")
 _JSON_SCALARS = {str: "string", bool: "boolean", int: "integer", float: "number"}
+#: Settings the model-sized view retired; still set, they would quietly do nothing.
+_RETIRED_VIEW_SETTINGS = ("SUBAGENT_TURN_RESULT_WINDOW", "SUBAGENT_THREAD_RESULT_BUDGET",
+                          "SUBAGENT_TURN_RESULT_BUDGET")
+_retired_settings_noted = False
+
+
+def _note_retired_settings() -> None:
+    """Say once, out loud, that a retired view setting is set and has no effect."""
+    global _retired_settings_noted
+    if _retired_settings_noted:
+        return
+    _retired_settings_noted = True
+    still_set = [name for name in _RETIRED_VIEW_SETTINGS if os.environ.get(name)]
+    if still_set:
+        logger.warning(
+            "%s no longer apply: what an agent sees is sized from the model's context window "
+            "(LLM_MODEL_CONTEXT_WINDOWS). Remove them.", ", ".join(still_set))
+
 
 
 def _json_schema_for(annotation: Any) -> Dict[str, Any]:
@@ -2662,6 +2680,7 @@ class BaseSubAgent(ABC):
         """Tokens the conversation may fill, from the context of the model in use."""
         from jarviscore.execution.llm import UNDECLARED_CONTEXT_WINDOW
 
+        _note_retired_settings()
         window = getattr(self.llm_client, "context_window", None)
         allowance = getattr(self.llm_client, "_declared_output_allowance", None)
         try:

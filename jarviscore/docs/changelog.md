@@ -68,7 +68,10 @@ All notable changes to JarvisCore Framework are documented here. This project fo
   oldest whole turns leave until half the room is free, the agent is told a turn or
   two before, and nothing in view is replaced by a pointer. Earlier results stay
   readable with `read_turn_result` by total size alone.
-  `SUBAGENT_TURN_RESULT_WINDOW` and `SUBAGENT_THREAD_RESULT_BUDGET` are ignored.
+  `SUBAGENT_TURN_RESULT_WINDOW` and `SUBAGENT_THREAD_RESULT_BUDGET` no longer apply, and a
+  warning names them when they are still set. A turn's prompt can now be much larger than
+  before on a model with a large window (up to three quarters of it): set
+  `LLM_MODEL_CONTEXT_WINDOWS` to the window you want to pay for.
 - **A call repeated in one reply runs once**, and the same reply's parallel calls
   count as one turn.
 
