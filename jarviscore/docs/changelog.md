@@ -51,6 +51,15 @@ All notable changes to JarvisCore Framework are documented here. This project fo
   away" in the goal-execution guide.
 - A `final_response_passthrough` step forwards its dependency's `result_summary` unchanged, so
   the producer's reply is the goal's answer rather than "Task completed".
+- **The coder's workspace commands run under OS confinement by default**, where they were
+  refused unless `ALLOW_UNSAFE_LOCAL_EXECUTION` was set; without confinement they are still
+  refused. See "Sandbox execution" in the production guide.
+- **Tools may declare a digest** (`register_tool(..., digest=fn)`): the line a successful
+  result establishes, kept in the agent's working state and shown once the result has left view.
+- A fetched page's publisher metadata (schema.org JSON-LD and description tags) is returned as
+  `publisher_metadata` and appended to `content` as a labelled section, so `content` is longer
+  on pages that carry it.
+- Search no longer fails to import on its own: `Mesh` is loaded lazily from `jarviscore.core`.
 - A file the coder sandbox refuses to collect (a link, a hard link, a path outside the
   workspace) is reported in `artifacts` with `"error": "Not collected: …"` and is never read,
   instead of disappearing from the result.

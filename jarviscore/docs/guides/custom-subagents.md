@@ -40,8 +40,14 @@ def register_tool(
     func: Callable,      # Async or sync callable
     description: str,    # Shown to LLM; include param schema
     phase: str = "action",  # "action" or "thinking": informational only
+    digest=None,         # Optional: result -> one line worth keeping, or None
 )
 ```
+
+`digest` names what a successful call established in one line (an exact figure, a file
+written, a record id). The agent keeps that line in its working state for the rest of the
+step and sees it once the full result has left its view, so it does not re-read to recall
+a fact it already found. Return `None` when a result has nothing worth keeping.
 
 ---
 
