@@ -1156,7 +1156,7 @@ class BaseSubAgent(ABC):
         # existed, so it is not taken; the agent finishes once it has seen them.
         actions = [call for call in calls if call["name"] != _DONE_FUNCTION] or calls[:1]
         # The same call written more than once in a reply is one request: it runs once.
-        asked, distinct = set(), []
+        asked, distinct, repeated = set(), [], {}
         for call in actions:
             arguments = _extract_json_object(call["arguments"]) if call["arguments"].strip() else {}
             request = (call["name"], json.dumps(arguments, sort_keys=True, default=str)
@@ -1164,6 +1164,8 @@ class BaseSubAgent(ABC):
             if request not in asked:
                 asked.add(request)
                 distinct.append(call)
+            else:
+                repeated[call["name"]] = repeated.get(call["name"], 0) + 1
         actions = distinct
         parsed = [
             BaseSubAgent._parse_native_call(call, content if index == 0 else "", tools_by_function)
@@ -1178,6 +1180,9 @@ class BaseSubAgent(ABC):
             first["more_calls"] = parsed[1:]
         if any(call["name"] == _DONE_FUNCTION for call in calls) and actions[0]["name"] != _DONE_FUNCTION:
             first["dropped_done"] = True
+        if repeated:
+            # Recorded, not hidden: the trace and the work record say how many repeats merged.
+            first["repeated_calls"] = repeated
         return first
 
     @staticmethod
@@ -1939,6 +1944,11 @@ class BaseSubAgent(ABC):
             total_cost += llm_result.get("cost_usd", 0.0)
             if self._native_protocol:
                 parsed = self._parse_native_turn(llm_result, tools_by_function)
+                if parsed.get("repeated_calls"):
+                    merged = state.internal_variables.setdefault("_repeated_calls", {})
+                    for tool, count in parsed["repeated_calls"].items():
+                        merged[tool] = merged.get(tool, 0) + count
+                    _trace.log_event("repeated_calls_merged", {"calls": parsed["repeated_calls"]})
             else:
                 parsed = self._parse_response_for_contract(content, context)
                 if parsed.get("type") == "done":
@@ -2896,6 +2906,9 @@ class BaseSubAgent(ABC):
             entry = record.setdefault(receipt.tool_name, {"calls": 0, "succeeded": 0})
             entry["calls"] += 1
             entry["succeeded"] += receipt.status == "success"
+        # Identical calls written twice in one reply ran once; how many were merged is kept.
+        for tool, count in ((state.internal_variables or {}).get("_repeated_calls") or {}).items():
+            record.setdefault(tool, {"calls": 0, "succeeded": 0})["repeated"] = count
         return record
 
     @staticmethod

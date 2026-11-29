@@ -123,3 +123,13 @@ def test_the_same_call_repeated_in_one_reply_runs_once():
     assert [action["native_call"]["id"] for action in kept] == ["c1", "c3", "c5"]
     # The turn keeps the first call, which is the one Gemini signed.
     assert kept[0]["native_call"]["signature"] == SIGNATURE
+    # Merged, not hidden: the turn says how many repeats of each tool it merged.
+    assert parsed["repeated_calls"] == {"read_a": 2}
+
+
+def test_the_work_record_keeps_how_many_repeats_were_merged():
+    from types import SimpleNamespace
+
+    state = SimpleNamespace(tool_history=[SimpleNamespace(tool_name="read_a", status="success")],
+                            internal_variables={"_repeated_calls": {"read_a": 2}})
+    assert BaseSubAgent._work_record(state) == {"read_a": {"calls": 1, "succeeded": 1, "repeated": 2}}
