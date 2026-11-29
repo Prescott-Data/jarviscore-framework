@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -34,13 +36,18 @@ class ProviderUnavailable(WorkflowBudgetExceeded):
 # 408 timeout, 425 too early, 429 rate limited, 5xx server-side, 529 overloaded.
 _UNAVAILABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504, 529})
 
+# Before Python 3.11 asyncio's and concurrent.futures' timeouts are their own classes, not
+# the builtin TimeoutError.
+_AWAY = (ProviderUnavailable, ConnectionError, TimeoutError, asyncio.TimeoutError,
+         concurrent.futures.TimeoutError)
+
 
 def is_provider_outage(error: BaseException | None) -> bool:
     """Whether a provider error says the provider is away rather than refusing the request."""
     seen: set[int] = set()
     while error is not None and id(error) not in seen:
         seen.add(id(error))
-        if isinstance(error, (ProviderUnavailable, ConnectionError, TimeoutError)):
+        if isinstance(error, _AWAY):
             return True
         if getattr(error, "status_code", None) in _UNAVAILABLE_STATUS:
             return True
