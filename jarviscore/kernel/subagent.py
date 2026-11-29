@@ -120,6 +120,9 @@ _WINDOW_SLIDE = 5
 _TURN_RESULT_BUDGET = int(os.getenv("SUBAGENT_TURN_RESULT_BUDGET", "2000000"))
 # Characters of earlier tool results each prompt carries whole; the newest is always whole.
 _THREAD_RESULT_BUDGET = int(os.getenv("SUBAGENT_THREAD_RESULT_BUDGET", "120000"))
+# A digest is one line per call; the most recent are kept, the oldest give way.
+_DIGEST_CHARACTERS = 360
+_DIGESTS_KEPT = 80
 # read_turn_result pages are shown whole, so each page is sized to fit the agent's view.
 _READ_PAGE_LIMIT = int(os.getenv("SUBAGENT_READ_PAGE_LIMIT", "20000"))
 
@@ -562,9 +565,12 @@ class ToolDefinition:
 
     def __init__(
         self, name: str, func: Callable, description: str, phase: Optional[str] = None,
-        parameters: Optional[Dict[str, Any]] = None,
+        parameters: Optional[Dict[str, Any]] = None, *,
+        digest: Optional[Callable[[Any], Optional[str]]] = None,
     ):
         self.name = name
+        # What a successful result established, in a line the agent keeps every turn.
+        self.digest = digest
         self.func = func
         self.description = description
         # A declared JSON Schema wins over the signature, which wrappers taking **kwargs hide.
@@ -674,10 +680,36 @@ class BaseSubAgent(ABC):
 
     def register_tool(
         self, name: str, func: Callable, description: str, phase: Optional[str] = None,
-        parameters: Optional[Dict[str, Any]] = None,
+        parameters: Optional[Dict[str, Any]] = None, *,
+        digest: Optional[Callable[[Any], Optional[str]]] = None,
     ) -> None:
-        """Register a tool available to this subagent."""
-        self._tools[name] = ToolDefinition(name, func, description, phase, parameters)
+        """Register a tool available to this subagent.
+
+        ``digest`` turns a successful result into the line worth keeping (an exact
+        locator and what it showed). The runtime keeps it, keyed by the call's receipt,
+        in the belief state every turn shows and every checkpoint carries, so an old
+        result need not be re-sent whole to be remembered.
+        """
+        self._tools[name] = ToolDefinition(
+            name, func, description, phase, parameters, digest=digest,
+        )
+
+    def _keep_digest(self, state: KernelState, receipt) -> None:
+        """Record what a successful call established, if its tool declares a digest."""
+        tool = self._tools.get(getattr(receipt, "tool_name", ""))
+        if tool is None or tool.digest is None or receipt.status != "success":
+            return
+        try:
+            fact = tool.digest(receipt.tool_output)
+        except Exception as exc:  # noqa: BLE001 - a digest must never fail the call it describes
+            self._log.warning("Digest for %s failed: %s", receipt.tool_name, exc)
+            return
+        if not fact:
+            return
+        state.belief_state[receipt.receipt_id] = str(fact)[:_DIGEST_CHARACTERS]
+        kept = [key for key in state.belief_state if str(key).startswith("tool:")]
+        for key in kept[:-_DIGESTS_KEPT]:
+            state.belief_state.pop(key, None)
 
     async def _keep_notes(self, state: KernelState, notes) -> None:
         """Write the agent's notes to its step scratchpad and its every-turn view."""
@@ -896,6 +928,7 @@ class BaseSubAgent(ABC):
                 duration_ms=round((time.monotonic() - started) * 1000), via_program=True,
             )
             receipts.append(receipt.receipt_id)
+            self._keep_digest(state, receipt)
             counts[name] = counts.get(name, 0) + 1
             self._note_result_shape(name, result)
             if trace is not None:
@@ -2179,6 +2212,7 @@ class BaseSubAgent(ABC):
                     duration_ms=tool_duration_ms,
                 )
                 turn_log["tool_receipt_id"] = tool_receipt.receipt_id
+                self._keep_digest(state, tool_receipt)
                 # The receipt's number names this result across the step's epochs; the loop's turn restarts in each.
                 call = state.tool_results_recorded
 
@@ -2554,6 +2588,7 @@ class BaseSubAgent(ABC):
                 action.tool, params, result, error=error, timestamp=started_at,
                 duration_ms=round((time.monotonic() - started) * 1000),
             )
+            self._keep_digest(state, receipt)
             if isinstance(result, dict) and result.get("performed") is False:
                 state.add_thought(
                     f"[HITL APPROVED, NOT YET PERFORMED] The person approved: {action.consequence}. "
