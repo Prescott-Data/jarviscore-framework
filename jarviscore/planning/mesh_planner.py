@@ -1537,6 +1537,9 @@ DAG STEPS:
 
 {self._planning_brief_section()}
 
+PUBLIC CONTEXT:
+{json.dumps(_public_context(context or {}), ensure_ascii=False, default=str)}
+
 Return exactly one json object: {{"complete": true, "missing": []}} only if every requested
 outcome, constraint, prohibition, approval boundary, fallback condition, scope
 limit and evidence requirement in SOURCE GOAL exists in the obligation ledger
