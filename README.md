@@ -99,6 +99,10 @@ async def main():
 asyncio.run(main())
 ```
 
+A declared `final_response_passthrough` forwards its sole dependency's artifact and
+canonical `result_summary` unchanged. Structured payload prose cannot replace the
+producer's authored reply. Coverage: `tests/test_mesh_goal.py::test_final_response_can_pass_through_one_validated_dependency`.
+
 Add capabilities as you need them: a [browser](https://jarviscore.developers.prescottdata.io/guides/browser-automation/)
 (`[browser]`), [durable workflows and crash recovery](https://jarviscore.developers.prescottdata.io/guides/workflows/)
 (`[redis]` with `REDIS_URL`), [agents on several machines](https://jarviscore.developers.prescottdata.io/concepts/p2p/)

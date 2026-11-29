@@ -2576,13 +2576,23 @@ class Mesh:
                             and len(step_def.get("depends_on", [])) == 1
                             and len(direct_dependency_results) == 1
                         ):
-                            artifact = copy.deepcopy(
-                                next(iter(direct_dependency_results.values()))
+                            dependency_id, artifact = next(iter(direct_dependency_results.items()))
+                            saved = (
+                                self._redis_store.get_step_output(workflow_id, dependency_id) or {}
                             )
-                            return attach_result_summary({
-                                "status": "success",
-                                "output": artifact,
-                            })
+                            producer = saved.get("output")
+                            reply = (
+                                producer.get("result_summary")
+                                if isinstance(producer, dict)
+                                else None
+                            )
+                            return attach_result_summary(
+                                {
+                                    "status": "success",
+                                    "output": copy.deepcopy(artifact),
+                                    "result_summary": reply,
+                                }
+                            )
                         async with self._bound_step_workspace(agent, task) as binding:
                             bound_result = await agent.execute_task(task)
                             if isinstance(bound_result, dict):
