@@ -473,9 +473,13 @@ class ContextManager:
         if recalled:
             add("recalled", self._build_recalled_block(recalled))
 
-        if state.belief_state:
+        # What a call established is shown here once its result has left the agent's view;
+        # a result still in the conversation is not repeated beside itself.
+        beliefs = {key: value for key, value in (state.belief_state or {}).items()
+                   if key not in in_conversation}
+        if beliefs:
             belief_block = "## BELIEF STATE\n"
-            for key, value in state.belief_state.items():
+            for key, value in beliefs.items():
                 belief_block += f"- `{key}`: {value}\n"
             add("belief_state", belief_block)
         # A call whose digest is kept above is remembered there; it is not re-sent whole.

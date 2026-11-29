@@ -112,9 +112,6 @@ _NOTE_PATTERN = re.compile(r"^NOTE:\s*(.+?)(?=\n(?:NOTE|THOUGHT|TOOL|PARAMS|DONE
 # nothing is cut, and nothing in view is swapped for a pointer. Results stay readable
 # through read_turn_result for the lifetime of the step, across epochs, within a total size.
 _TURN_RESULT_BUDGET = int(os.getenv("SUBAGENT_TURN_RESULT_BUDGET", "2000000"))
-# A digest is one line per call; the most recent are kept, the oldest give way.
-_DIGEST_CHARACTERS = 360
-_DIGESTS_KEPT = 80
 # read_turn_result pages are shown whole, so each page is sized to fit the agent's view.
 _READ_PAGE_LIMIT = int(os.getenv("SUBAGENT_READ_PAGE_LIMIT", "20000"))
 
@@ -717,10 +714,9 @@ class BaseSubAgent(ABC):
             return
         if not fact:
             return
-        state.belief_state[receipt.receipt_id] = str(fact)[:_DIGEST_CHARACTERS]
-        kept = [key for key in state.belief_state if str(key).startswith("tool:")]
-        for key in kept[:-_DIGESTS_KEPT]:
-            state.belief_state.pop(key, None)
+        # The line is the tool's own, kept whole, one per call. It is shown once the call's
+        # result has left the agent's view; while the result is in view it speaks for itself.
+        state.belief_state[receipt.receipt_id] = str(fact)
 
     async def _keep_notes(self, state: KernelState, notes) -> None:
         """Write the agent's notes to its step scratchpad and its every-turn view."""

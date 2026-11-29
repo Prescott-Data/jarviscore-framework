@@ -66,3 +66,25 @@ def test_working_memory_thoughts_are_bounded():
     current.add_thought("[DONE_GATE] " + "rejected payload " * 5000)
     context = ContextManager().build_context(current)
     assert len(context) < 6000
+
+
+def test_a_digest_is_kept_as_the_tool_wrote_it_for_every_call():
+    """No fixed length and no fixed count: the line is the tool's, and each call keeps its own."""
+    agent, current = Agent(), state()
+    agent._tools["read_passage"].digest = lambda result: "ref " + "finding; " * 100
+    receipts = [current.add_tool_result("read_passage", {}, PASSAGE) for _ in range(200)]
+    for receipt in receipts:
+        agent._keep_digest(current, receipt)
+    assert len(current.belief_state) == 200
+    assert current.belief_state[receipts[0].receipt_id] == "ref " + "finding; " * 100
+
+
+def test_a_digest_is_shown_once_its_result_has_left_view_not_beside_it():
+    agent, current = Agent(), state()
+    receipt = current.add_tool_result("read_passage", {}, PASSAGE)
+    agent._keep_digest(current, receipt)
+    manager = ContextManager()
+    in_view = manager.build_context(current, in_conversation=frozenset({receipt.receipt_id}))
+    assert "accounts-v1/s1 (Accounts.pdf)" not in in_view
+    out_of_view = manager.build_context(current)
+    assert "accounts-v1/s1 (Accounts.pdf)" in out_of_view
