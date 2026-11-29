@@ -2189,3 +2189,55 @@ def test_a_declared_deliverable_is_described_as_the_answer_not_as_extra_data():
     # Without a declared deliverable, the answer is the summary, as before.
     plain = BaseSubAgent._done_function({})["function"]["parameters"]["properties"]
     assert "never a copy of the answer" in plain["result"]["description"]
+
+
+class TestProviderOutage:
+    """A provider that is away is a resumable interruption, typed so the mesh can wait."""
+
+    @pytest.mark.asyncio
+    async def test_router_outage_requests_a_resume_typed_as_provider_unavailable(
+        self, mock_llm, mock_sandbox
+    ):
+        from jarviscore.orchestration.budget import ProviderUnavailable
+
+        decision_client = SimpleNamespace(
+            evaluate=AsyncMock(side_effect=ProviderUnavailable("All LLM providers failed"))
+        )
+        kernel = Kernel(llm_client=mock_llm, sandbox=mock_sandbox,
+                        decision_client=decision_client,
+                        config={"kernel_router_provider": "typesafe"})
+        output = await kernel.execute(task="Route this task", max_dispatches=1)
+        assert output.status == "epoch_exhausted"
+        assert output.metadata["typed_outcome"] == "PROVIDER_UNAVAILABLE"
+
+    @pytest.mark.asyncio
+    async def test_a_subagent_model_call_outage_checkpoints_and_is_typed_for_the_mesh(
+        self, mock_sandbox
+    ):
+        from jarviscore.orchestration.budget import ProviderUnavailable
+
+        class Away:
+            calls = 0
+
+            async def generate(self, *args, **kwargs):
+                Away.calls += 1
+                raise ProviderUnavailable("All LLM providers failed")
+
+        kernel = Kernel(llm_client=Away(), sandbox=mock_sandbox,
+                        config={"kernel_max_turns": 10})
+        output = await kernel.execute(task="Find evidence", agent_default_role="researcher",
+                                      max_dispatches=1)
+        assert output.status == "epoch_exhausted"
+        assert output.metadata["typed_outcome"] == "PROVIDER_UNAVAILABLE"
+        assert Away.calls == 1  # Not retried in place: the mesh waits instead.
+
+
+def test_the_mesh_recognises_a_step_stopped_by_a_provider_outage():
+    from jarviscore.core.mesh import provider_unavailable
+
+    assert provider_unavailable({"status": "epoch_exhausted", "typed_outcome": "PROVIDER_UNAVAILABLE"})
+    assert provider_unavailable({"status": "epoch_exhausted",
+                                 "yield_metadata": {"typed_outcome": "PROVIDER_UNAVAILABLE"}})
+    assert not provider_unavailable({"status": "epoch_exhausted",
+                                     "typed_outcome": "CONTINUE_NEW_EXECUTION_EPOCH"})
+    assert not provider_unavailable(None)

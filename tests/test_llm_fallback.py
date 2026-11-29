@@ -1192,3 +1192,37 @@ async def test_when_every_provider_fails_the_last_provider_error_is_the_cause():
     with pytest.raises(RuntimeError, match="All LLM providers failed") as raised:
         await llm._generate_inner([{"role": "user", "content": "hi"}], 0.0, 10)
     assert raised.value.__cause__ is outage
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cause,outage", [
+    (ConnectionError("Connection error."), True),
+    (TimeoutError(), True),
+    (SimpleNamespace, None),
+])
+async def test_an_unreachable_provider_is_a_resumable_interruption_not_a_failure(cause, outage):
+    """Agents checkpoint and continue on a resumable interruption; a provider that is down
+    must take that path, while a refused request still fails."""
+    from jarviscore.orchestration.budget import ProviderUnavailable, WorkflowBudgetExceeded
+
+    def status(code):
+        error = RuntimeError(f"Error code: {code}")
+        error.status_code = code
+        return error
+
+    cases = [(cause, outage)] if outage is not None else [
+        (status(503), True), (status(429), True), (status(502), True),
+        (status(400), False), (status(422), False), (ValueError("bad"), False),
+    ]
+    for error, expected in cases:
+        llm = UnifiedLLMClient.__new__(UnifiedLLMClient)
+        llm.config = {"llm_max_retries_429": 0, "llm_429_base_delay": 0}
+        llm.provider_order = [LLMProvider.AZURE]
+        llm._dispatch = AsyncMock(side_effect=error)
+        with pytest.raises(RuntimeError, match="All LLM providers failed") as raised:
+            await llm._generate_inner([{"role": "user", "content": "hi"}], 0.0, 10)
+        assert isinstance(raised.value, ProviderUnavailable) is expected
+        if expected:
+            assert isinstance(raised.value, WorkflowBudgetExceeded)
+            assert raised.value.recoverable
+        assert raised.value.__cause__ is error

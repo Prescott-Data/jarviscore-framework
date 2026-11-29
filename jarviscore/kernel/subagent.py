@@ -1844,7 +1844,9 @@ class BaseSubAgent(ABC):
                         metadata={
                             "tokens": total_tokens,
                             "cost_usd": total_cost,
-                            "typed_outcome": "CONTINUE_NEW_EXECUTION_EPOCH",
+                            # A provider outage resumes the same way, after the mesh waits.
+                            "typed_outcome": getattr(e, "typed_outcome", None)
+                            or "CONTINUE_NEW_EXECUTION_EPOCH",
                             "checkpointed": memory is not None,
                         },
                     )

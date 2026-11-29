@@ -22,7 +22,11 @@ from jarviscore.execution.governor import current_lane, process_governor, retry_
 from jarviscore.config.paths import runtime_path
 from jarviscore.promo import PROMO_MODEL
 from jarviscore.auth.spending import PersonCharge
-from jarviscore.orchestration.budget import current_workflow_budget
+from jarviscore.orchestration.budget import (
+    ProviderUnavailable,
+    current_workflow_budget,
+    is_provider_outage,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -825,11 +829,14 @@ class UnifiedLLMClient:
                 "shows what is set."
             )
         # The provider's own error is the cause, so callers can tell an outage (retry later)
-        # from a request the provider refused.
-        raise RuntimeError(
+        # from a request the provider refused. An outage is a resumable interruption.
+        message = (
             f"All LLM providers failed. Last error: {last_error}\n"
             f"Tried: {[p.value for p in self.provider_order]}"
-        ) from last_error
+        )
+        if is_provider_outage(last_error):
+            raise ProviderUnavailable(message) from last_error
+        raise RuntimeError(message) from last_error
 
     @staticmethod
     def _is_rate_limit(error: BaseException) -> bool:

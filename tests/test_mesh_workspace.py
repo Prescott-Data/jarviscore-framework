@@ -1138,3 +1138,50 @@ async def test_snapshots_on_shared_storage_can_be_claimed_by_any_node(tmp_path, 
         "provider": "fixture", "locator": "project", "revision": "main"}})
 
     assert context["source_snapshot"]["storage_scope"] == scope
+
+
+@pytest.mark.asyncio
+async def test_a_provider_outage_never_fails_the_step_and_it_resumes_when_the_provider_returns(
+    monkeypatch,
+):
+    """Overnight the model gateway is closed: steps must wait, not spend their epoch limit
+    and fail, and must finish once it reopens."""
+    now = [1000.0]
+    monkeypatch.setattr("jarviscore.storage.redis_store.time.time", lambda: now[0])
+    away = [True]
+
+    class Peer(Agent):
+        role = "analysis"
+        capabilities: ClassVar[list[str]] = ["analysis"]
+
+        async def execute_task(self, task):
+            if away[0]:
+                return {"status": "epoch_exhausted", "typed_outcome": "PROVIDER_UNAVAILABLE",
+                        "output": None}
+            return {"status": "success", "output": {"answer": 42}}
+
+    redis = __import__(
+        "jarviscore.testing", fromlist=["MockRedisContextStore"]
+    ).MockRedisContextStore()
+    mesh = Mesh(config={"p2p_enabled": False})
+    mesh._redis_store = redis
+    peer = mesh.add(Peer)
+    redis.publish_workflow(
+        "wf-outage", goal="Wait out the night", context={}, obligations=[],
+        steps=[{"id": "step-1", "capability": "analysis", "effect": "read",
+                "task": "Analyze", "depends_on": []}],
+        budget={"max_epochs_per_step": 1},
+    )
+    for _ in range(5):  # More outages than the epoch limit allows epochs.
+        await mesh._execute_distributed_step(
+            peer, "wf-outage", "step-1", redis.get_step_definition("wf-outage", "step-1"))
+        step = redis.get_step_definition("wf-outage", "step-1")
+        assert step["status"] == "pending" and step["not_before"] > now[0]
+        await mesh._execute_distributed_step(peer, "wf-outage", "step-1", step)  # Too early.
+        assert redis.get_step_definition("wf-outage", "step-1")["provider_outages"] == step[
+            "provider_outages"]
+        now[0] = step["not_before"]
+    away[0] = False
+    await mesh._execute_distributed_step(
+        peer, "wf-outage", "step-1", redis.get_step_definition("wf-outage", "step-1"))
+    assert redis.get_step_status("wf-outage", "step-1") == "completed"
