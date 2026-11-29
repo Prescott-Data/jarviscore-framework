@@ -1038,20 +1038,32 @@ class BaseSubAgent(ABC):
         }
         declared = (context or {}).get("output_schema")
         definitions: Dict[str, Any] = {}
+        summary_description = (
+            "The complete answer the person reads, with any lists or "
+            "details they asked for. No receipt ids here."
+        )
         if hasattr(declared, "model_json_schema"):
             schema = declared.model_json_schema()
             # "#/$defs/..." references resolve from the parameters root.
             definitions = schema.pop("$defs", {})
-            result = {**schema, **result}
+            name = getattr(declared, "__name__", "deliverable")
+            # A declared deliverable is this step's answer: describing it as extra data
+            # (never the answer) contradicted the schema it must satisfy.
+            result = {**schema, "description": (
+                f"This step's deliverable, a {name}: the complete answer goes in its "
+                "fields, in the shape the schema requires. Where it reports what a tool "
+                "did, cite that call's receipt in it as tool_receipt_id."
+            )}
+            summary_description = (
+                f"One or two sentences on what the {name} in result contains; the "
+                "answer itself goes in result. No receipt ids here."
+            )
         parameters: Dict[str, Any] = {
             "type": "object",
             "properties": {
                 "summary": {
                     "type": "string",
-                    "description": (
-                        "The complete answer the person reads, with any lists or "
-                        "details they asked for. No receipt ids here."
-                    ),
+                    "description": summary_description,
                 },
                 "result": result,
                 # No working_notes: done ends the run, so a note written here is never read.

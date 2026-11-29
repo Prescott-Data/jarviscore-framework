@@ -2164,3 +2164,28 @@ class TestTheRouterMayAnswer:
 
         assert output.status == "failure"
         assert output.metadata["routing_error"]
+
+
+def test_a_declared_deliverable_is_described_as_the_answer_not_as_extra_data():
+    """Live: a step declaring CitedAnswer was told its result was 'never a copy of the
+    answer; leave it out', so the model put the answer in summary, the schema check
+    rejected the empty result, and the same submission repeated until the step failed."""
+    from pydantic import BaseModel
+
+    from jarviscore.kernel.subagent import BaseSubAgent
+
+    class CitedAnswer(BaseModel):
+        """An answer with its citations."""
+        status: str
+        answer: str
+
+    declared = BaseSubAgent._done_function({"output_schema": CitedAnswer})["function"]
+    result = declared["parameters"]["properties"]["result"]
+    summary = declared["parameters"]["properties"]["summary"]
+    assert "never a copy of the answer" not in result["description"]
+    assert "leave it out" not in result["description"]
+    assert "CitedAnswer" in result["description"] and "answer" in result["description"]
+    assert "CitedAnswer" in summary["description"]
+    # Without a declared deliverable, the answer is the summary, as before.
+    plain = BaseSubAgent._done_function({})["function"]["parameters"]["properties"]
+    assert "never a copy of the answer" in plain["result"]["description"]
