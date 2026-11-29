@@ -33,7 +33,28 @@ All notable changes to JarvisCore Framework are documented here. This project fo
 
 ## Unreleased
 
+### Changed
+
+- **What an agent sees of its own work is sized by the model, not by fixed counts.**
+  The Kernel kept the last 10 exchanges and 120,000 characters of earlier results in
+  view whatever the model's context held, replaced an earlier result with a pointer
+  past that, and kept only the last 10 results readable. A step that read 100,000
+  characters of records lost them from view on a model with room for a million
+  tokens and read them again. Now everything a step has done stays in view, whole,
+  while it fits three quarters of the model's context window after its output
+  allowance. The window is declared per model with `LLM_MODEL_CONTEXT_WINDOWS`
+  (`LLM_DEFAULT_CONTEXT_WINDOW`, 128,000, for an undeclared model). Past it the
+  oldest whole turns leave until half the room is free, the agent is told a turn or
+  two before, and nothing in view is replaced by a pointer. Earlier results stay
+  readable with `read_turn_result` by total size alone.
+  `SUBAGENT_TURN_RESULT_WINDOW` and `SUBAGENT_THREAD_RESULT_BUDGET` are ignored.
+- **A call repeated in one reply runs once**, and the same reply's parallel calls
+  count as one turn.
+
 ### Fixed
+
+- **`LLM_TIMEOUT` bounds Gemini and Vertex AI calls.** The google-genai clients were
+  built without a timeout and waited for a response with no limit.
 
 - **Standalone internet search imports.** Importing `InternetSearch` before the
   Mesh or Kernel no longer enters a circular import through the default

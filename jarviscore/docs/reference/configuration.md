@@ -107,6 +107,8 @@ These become important once you run more than two agents concurrently against a 
 | `LLM_MAX_RETRIES_429` | `4` | Retry attempts when a provider returns 429 before giving up. |
 | `LLM_429_BASE_DELAY` | `2.0` | Exponential backoff base delay in seconds. Actual delay: `min(base × 2^attempt, 60s)`. |
 | `LLM_MODEL_OUTPUT_LIMITS` | `{}` | JSON map of model or deployment name to its completion-token ceiling, e.g. `{"gpt-5.2-chat": 128000}`. Calls that do not set `max_tokens` receive the serving model's declared ceiling, bounded by the remaining workflow budget. Declare reasoning models here: their hidden reasoning is billed against the same allowance. |
+| `LLM_MODEL_CONTEXT_WINDOWS` | `{}` | JSON map of model or deployment name to its context window in tokens, e.g. `{"gemini-2.5-pro": 1048576}`. An agent keeps everything it has done in a step in view while it fits the serving model's window. |
+| `LLM_DEFAULT_CONTEXT_WINDOW` | `128000` | Context window taken for a model that is not declared above. |
 | `LLM_DEFAULT_MAX_TOKENS` | `4000` | Output allowance for calls to models without a declared ceiling. |
 | `LLM_PRICES` | `{}` | JSON map of model or deployment name to its price per 1M tokens, e.g. `{"gpt-5.6-luna": {"input": 1.25, "output": 10.0, "cached": 0.125}}`. Declared prices override the built-in table. Cached input is billed at `cached` when given. A model with no known price is costed at $3/$15 per 1M input/output tokens, logged once as an estimate, and its calls report `price_source: "default"`. |
 | `AZURE_CONTENT_FILTER_REPAIR_ENABLED` | `false` | Opt into an Azure-specific content-filter retry that applies a provider-safe preamble and neutral wording after the raw prompt is rejected. Off by default so prompt rewriting never hides developer intent. |
@@ -465,17 +467,21 @@ These control how the Kernel allocates context across its OODA turns. You will n
 
 **Tool result observation**
 
-Each tool result is shown to the agent whole, once: in the conversation while it
-is among the agent's recent exchanges, and in the list of recent actions after
-that. Results of the last few turns also stay readable with `read_turn_result`,
-a page at a time. Nothing is cut: older results are released whole, and the
-agent is told why.
+Each tool result is shown to the agent whole, and everything the agent has done in
+a step stays in its conversation for as long as the model's context holds it. How
+much that is comes from the model: its declared context window
+(`LLM_MODEL_CONTEXT_WINDOWS`, or `LLM_DEFAULT_CONTEXT_WINDOW` for a model nobody
+declared), less its output allowance, of which the conversation may fill three
+quarters. Only a step long enough to pass that sees its oldest whole turns leave
+view, and the agent is told a turn or two before. Nothing in view is cut or
+replaced by a pointer. A result that has left view stays readable with
+`read_turn_result`, a page at a time, within a total size.
 
 | Variable | Default | Description |
 |---|---|---|
 | `SUBAGENT_OBSERVATION_LIMIT` | removed | Tool results are no longer clipped; the agent sees each one whole. The setting is ignored. |
-| `SUBAGENT_TURN_RESULT_WINDOW` | `10` | Number of recent tool results kept whole for `read_turn_result`. |
-| `SUBAGENT_TURN_RESULT_BUDGET` | `2000000` | Total characters kept across those results; older results are released whole when exceeded. |
+| `SUBAGENT_TURN_RESULT_WINDOW` | removed | Earlier results are kept by total size alone, however many calls ago they were made. The setting is ignored. |
+| `SUBAGENT_TURN_RESULT_BUDGET` | `2000000` | Total characters of earlier results kept readable with `read_turn_result`; the oldest are released whole when exceeded. |
 | `SUBAGENT_READ_PAGE_LIMIT` | `20000` | Largest page `read_turn_result` returns; each page is shown whole. |
 
 ---

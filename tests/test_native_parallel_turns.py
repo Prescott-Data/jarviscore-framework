@@ -86,49 +86,23 @@ def test_text_after_tool_results_goes_before_them_in_the_gemini_turn():
     assert [part.function_response.name for part in last[1:]] == ["read_a", "read_b"]
 
 
-def test_the_history_window_never_starts_part_way_through_a_turn():
-    from jarviscore.kernel.subagent import _CONVERSATION_WINDOW, _in_view
+def test_the_view_never_starts_part_way_through_a_turn():
+    from jarviscore.kernel.subagent import _entry_tokens, _view
 
     def entry(index, turn):
         call = {"id": f"c{index}", "name": "read", "arguments": "{}"}
-        if index == 0 or turn != f"t{index - 1}":
-            call["signature"] = SIGNATURE
-        return {"assistant": "", "observation": str(index), "native_turn": turn, "tool_call": call}
+        return {"assistant": "", "observation": "word " * 200, "native_turn": turn, "tool_call": call}
 
-    # A long run whose window cut would fall inside a three-call parallel turn.
-    entries = [entry(i, f"t{i}") for i in range(20)]
-    cut = len(entries) - len(_in_view(entries))
-    for i in (cut - 1, cut, cut + 1):
-        entries[i]["native_turn"] = "parallel"
-        entries[i]["tool_call"].pop("signature", None)
-    entries[cut - 1]["tool_call"]["signature"] = SIGNATURE
-    visible = _in_view(entries)
-    assert visible[0] is entries[cut - 1]  # The whole turn is in view, from its first call.
-    assert len(visible) <= len(entries) - cut + 1 + _CONVERSATION_WINDOW
+    # A long run of three-call parallel turns, on a model with room for about half of it.
+    entries = [entry(i, f"t{i // 3}") for i in range(60)]
+    for i in range(0, 60, 3):
+        entries[i]["tool_call"]["signature"] = SIGNATURE
+    start, visible = _view(entries, budget=sum(_entry_tokens(e) for e in entries) // 2)
+    assert 0 < start and start % 3 == 0  # Whole turns left; the view opens on a signed call.
     messages = []
-    _thread_history(messages, entries)
+    _thread_history(messages, visible)
     first = next(m for m in messages if m.get("tool_calls"))
     assert first["tool_calls"][0].get("signature") == SIGNATURE
-
-
-def test_a_checkpoint_keeps_a_parallel_turn_whole():
-    import json as _json
-
-    from jarviscore.kernel.state import KernelState
-    from jarviscore.kernel.subagent import _CONVERSATION_WINDOW, _checkpoint
-
-    entries = [{"assistant": "", "observation": str(i), "native_turn": f"t{i}",
-                "tool_call": {"id": f"c{i}", "name": "read", "arguments": "{}",
-                              "signature": SIGNATURE}} for i in range(14)]
-    cut = len(entries) - _CONVERSATION_WINDOW
-    for i in (cut - 2, cut - 1, cut):          # a three-call turn across the cut
-        entries[i]["native_turn"] = "parallel"
-        if i != cut - 2:
-            entries[i]["tool_call"].pop("signature")
-    state = KernelState(task="t")
-    kept = _json.loads(_checkpoint(state, entries))["conversation"]
-    assert kept[0]["observation"] == str(cut - 2)  # From the turn's first, signed call.
-    assert kept[0]["tool_call"]["signature"] == SIGNATURE
 
 
 def test_the_same_call_repeated_in_one_reply_runs_once():

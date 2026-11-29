@@ -35,6 +35,8 @@ logger = logging.getLogger(__name__)
 # is bounded so serializing the evidence can never outlive the call it describes.
 _METADATA_MAX_DEPTH = 6
 _TOKEN_COUNTER = ContextManager()
+# Context taken for a model whose window nobody declared (LLM_DEFAULT_CONTEXT_WINDOW).
+UNDECLARED_CONTEXT_WINDOW = 128_000
 
 
 def _model_dump(value: Any) -> Optional[Dict[str, Any]]:
@@ -608,6 +610,28 @@ class UnifiedLLMClient:
             }.get(provider)
         declared = (self.config.get("llm_model_output_limits") or {}).get(model)
         return int(declared or self.config.get("llm_default_max_tokens", 4000))
+
+    def context_window(self, model: Optional[str] = None) -> int:
+        """Tokens the model serving this call can take in: its declared context window.
+
+        A property of the model, declared like its output ceiling
+        (``LLM_MODEL_CONTEXT_WINDOWS``). The kernel sizes what an agent keeps in view
+        from it, so an undeclared model is given ``LLM_DEFAULT_CONTEXT_WINDOW``, a size
+        today's models all hold, rather than one it might not have.
+        """
+        if model is None:
+            provider = (getattr(self, "provider_order", None) or [None])[0]
+            model = {
+                LLMProvider.PROMO: PROMO_MODEL,
+                LLMProvider.AZURE: self.config.get("azure_deployment"),
+                LLMProvider.CLAUDE: self.config.get("claude_model"),
+                LLMProvider.GEMINI: self.config.get("gemini_model"),
+                LLMProvider.VERTEX_AI: self.config.get("vertex_ai_model"),
+                LLMProvider.VLLM: self.config.get("llm_model"),
+            }.get(provider)
+        declared = (self.config.get("llm_model_context_windows") or {}).get(model)
+        return int(declared or self.config.get(
+            "llm_default_context_window", UNDECLARED_CONTEXT_WINDOW))
 
     async def generate(
         self,
