@@ -31,7 +31,16 @@ All notable changes to JarvisCore Framework are documented here. This project fo
 
 ---
 
-## Unreleased
+## 3.1.0 <span class="changelog-date">2026-11-29</span>
+
+<div class="changelog-meta" markdown>
+<a class="changelog-release-link" href="https://github.com/Prescott-Data/jarviscore-framework/releases/tag/v3.1.0" target="_blank" rel="noopener noreferrer">View release on GitHub →</a>
+</div>
+
+Reasoning levels on every provider, an agent's view sized by its model, provider outages that
+pause work instead of failing it, and Gemini tool turns that replay. Upgrading: if you set
+`SUBAGENT_TURN_RESULT_WINDOW` or `SUBAGENT_THREAD_RESULT_BUDGET`, remove them and declare
+`LLM_MODEL_CONTEXT_WINDOWS`; a turn's prompt can now be much larger on a large-window model.
 
 ### Changed
 
