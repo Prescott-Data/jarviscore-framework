@@ -1115,10 +1115,13 @@ class BaseSubAgent(ABC):
             name = getattr(declared, "__name__", "deliverable")
             # A declared deliverable is this step's answer: describing it as extra data
             # (never the answer) contradicted the schema it must satisfy.
+            own = str(schema.get("description") or "").strip()
             result = {**schema, "description": (
                 f"This step's deliverable, a {name}: the complete answer goes in its "
                 "fields, in the shape the schema requires. Where it reports what a tool "
                 "did, cite that call's receipt in it as tool_receipt_id."
+                # The deliverable's own description (its docstring) is kept, after this.
+                + (f" {own}" if own else "")
             )}
             summary_description = (
                 f"One or two sentences on what the {name} in result contains; the "
