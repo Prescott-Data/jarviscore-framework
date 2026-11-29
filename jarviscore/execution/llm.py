@@ -47,10 +47,12 @@ def _model_dump(value: Any) -> Optional[Dict[str, Any]]:
 
 def _metadata_value(value: Any, _depth: int = 0, _seen: frozenset = frozenset()) -> Any:
     """Serialize selected SDK completion fields, not the full provider response."""
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
+    # Enums first: SDK enums such as google-genai's FinishReason are str-enums, and str()
+    # of one is "FinishReason.STOP", not its value.
     if isinstance(value, Enum):
         return _metadata_value(value.value, _depth, _seen)
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
     if _depth >= _METADATA_MAX_DEPTH or id(value) in _seen:
         return repr(value)
     seen = _seen | {id(value)}
