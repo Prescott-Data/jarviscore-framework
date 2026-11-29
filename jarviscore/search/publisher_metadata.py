@@ -121,13 +121,21 @@ def extract_publisher_metadata(soup: BeautifulSoup, source_url: str) -> list[dic
     records: list[dict[str, Any]] = []
     seen: set[str] = set()
     output_chars = 0
+    # What a limit left out is counted and reported as a last record, never dropped silently.
+    left_out = {"records": 0, "characters": 0}
 
     def add(value: dict, format_: str, **location: Any) -> None:
         nonlocal output_chars
-        if not value or len(records) >= _MAX_RECORDS:
+        if not value:
             return
         key = json.dumps(value, ensure_ascii=True, sort_keys=True)
-        if key in seen or output_chars + len(key) > _MAX_OUTPUT_CHARS:
+        if key in seen:
+            return
+        if len(records) >= _MAX_RECORDS:
+            left_out["records"] += 1
+            return
+        if output_chars + len(key) > _MAX_OUTPUT_CHARS:
+            left_out["characters"] += 1
             return
         seen.add(key)
         output_chars += len(key)
@@ -136,7 +144,6 @@ def extract_publisher_metadata(soup: BeautifulSoup, source_url: str) -> list[dic
                 "format": format_,
                 "source_url": source_url,
                 "provenance": "publisher_metadata",
-                "independently_verified": False,
                 **location,
                 "value": value,
             }
@@ -244,6 +251,13 @@ def extract_publisher_metadata(soup: BeautifulSoup, source_url: str) -> list[dic
         value = clean(node, context, 0, set(), [128])
         if value and any(key not in {"@id", "@type"} for key in value):
             add(value, "json-ld", script_index=script_index, json_path=path)
+    for reason, count in (
+        (f"more than {_MAX_RECORDS} records", left_out["records"]),
+        (f"more than {_MAX_OUTPUT_CHARS} characters of metadata", left_out["characters"]),
+    ):
+        if count:
+            records.append({"format": "omitted", "source_url": source_url,
+                            "provenance": "publisher_metadata", "count": count, "reason": reason})
     return records
 
 

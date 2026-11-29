@@ -120,8 +120,11 @@ section, so text-only consumers do not silently lose publisher claims.
 `meta_tags` remains available unchanged. Metadata does not influence whether the
 existing browser fallback is attempted.
 
+Extraction is bounded. Records beyond a limit are not dropped silently: a last record
+with `format: "omitted"` gives how many were left out and why.
+
 **Metadata is not verification.** Every metadata record carries
-`provenance: "publisher_metadata"` and `independently_verified: false`. A
+`provenance: "publisher_metadata"`. A
 publisher's biography or an agency's description of its own register may be
 self-reported; neither is automatically independent corroboration or proof.
 

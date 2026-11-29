@@ -56,7 +56,7 @@ async def _capture(html, *, browser_content=None):
 
 
 def _values(result):
-    return [record["value"] for record in result["publisher_metadata"]]
+    return [record["value"] for record in result["publisher_metadata"] if "value" in record]
 
 
 @pytest.mark.asyncio
@@ -82,7 +82,6 @@ async def test_nested_profile_biography_has_provenance_and_is_not_visible_text()
     assert record["source_url"] == SOURCE_URL
     assert record["format"] == "json-ld"
     assert record["json_path"] == "$.mainEntity"
-    assert record["independently_verified"] is False
     assert record["provenance"] == "publisher_metadata"
     assert "twenty years" not in result["visible_content"]
     assert "twenty years" in result["content"]
@@ -118,7 +117,7 @@ async def test_official_source_descriptions_remain_publisher_claims():
     assert "Agency description of its own register." in result["content"]
     assert "Open Graph publisher description." in result["content"]
     assert "statutory remit" in result["content"]
-    assert all(not record["independently_verified"] for record in result["publisher_metadata"])
+    assert all(record["provenance"] == "publisher_metadata" for record in result["publisher_metadata"])
 
 
 @pytest.mark.asyncio
@@ -315,7 +314,9 @@ async def test_metadata_resource_limits_and_deep_malformed_values_are_local_fail
 
     assert "error" not in result
     assert result["visible_content"] == "Still readable."
-    assert len(result["publisher_metadata"]) <= 32
+    kept = [record for record in result["publisher_metadata"] if record["format"] != "omitted"]
+    assert len(kept) <= 32
+    assert any(record["format"] == "omitted" for record in result["publisher_metadata"])
     assert "not a valid description" not in result["content"]
     assert any(value.get("name") == "A Person" for value in _values(result))
 
@@ -327,3 +328,20 @@ async def test_duplicate_entities_do_not_create_independent_sources():
 
     assert len(result["publisher_metadata"]) == 1
     assert result["publisher_metadata"][0]["source_url"] == SOURCE_URL
+
+
+def test_records_left_out_at_a_limit_are_counted_not_dropped_silently():
+    from bs4 import BeautifulSoup
+
+    from jarviscore.search import publisher_metadata as metadata
+
+    page = "".join(f'<meta name="description" content="Description {index}">' for index in range(1)) + "".join(
+        _json_ld({"@context": "https://schema.org", "@type": "Organization", "name": f"Org {index}"})
+        for index in range(metadata._MAX_RECORDS + 5))
+    records = metadata.extract_publisher_metadata(BeautifulSoup(page, "html.parser"), SOURCE_URL)
+
+    kept = [record for record in records if record["format"] != "omitted"]
+    omitted = [record for record in records if record["format"] == "omitted"]
+    assert len(kept) == metadata._MAX_RECORDS
+    assert omitted == [{"format": "omitted", "source_url": SOURCE_URL, "provenance": "publisher_metadata",
+                        "count": 6, "reason": f"more than {metadata._MAX_RECORDS} records"}]
