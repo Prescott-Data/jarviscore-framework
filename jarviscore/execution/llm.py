@@ -149,6 +149,7 @@ except ImportError:
 
 try:
     from anthropic import Anthropic, DefaultHttpxClient as AnthropicHttpxClient
+    from anthropic import Timeout as AnthropicTimeout
     CLAUDE_AVAILABLE = True
 except ImportError:
     CLAUDE_AVAILABLE = False
@@ -469,15 +470,30 @@ class UnifiedLLMClient:
             if claude_key:
                 try:
                     claude_http = AnthropicHttpxClient(limits=_connection_limits(self.config))
+                    # Bounded like Azure, Gemini and Vertex. With no limit of its own the
+                    # SDK waits ten minutes a try and tries three times, so a request the
+                    # provider stopped answering held its caller for many minutes.
+                    # The SDK's own Timeout: newer releases use their own HTTP package
+                    # and refuse an httpx.Timeout.
+                    claude_limits = {
+                        "timeout": AnthropicTimeout(
+                            float(self.config.get("llm_timeout", 120)),
+                            connect=float(self.config.get("llm_connect_timeout", 10.0)),
+                        ),
+                        "max_retries": int(self.config.get("claude_max_retries", 1)),
+                    }
                     if claude_endpoint:
                         self.claude_client = Anthropic(
                             api_key=claude_key,
                             base_url=claude_endpoint,
                             http_client=claude_http,
+                            **claude_limits,
                         )
                         logger.info(f"✓ Claude provider available (fallback): {claude_endpoint}")
                     else:
-                        self.claude_client = Anthropic(api_key=claude_key, http_client=claude_http)
+                        self.claude_client = Anthropic(
+                            api_key=claude_key, http_client=claude_http, **claude_limits,
+                        )
                         logger.info("✓ Claude provider available (fallback)")
                     self.provider_order.append(LLMProvider.CLAUDE)
                 except Exception as e:

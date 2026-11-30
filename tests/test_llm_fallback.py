@@ -1408,3 +1408,16 @@ async def test_claude_is_sent_a_temperature_only_when_one_was_set(passed, config
     await llm.generate(messages=[{"role": "user", "content": "hi"}], max_tokens=10, **passed)
 
     assert create.call_args.kwargs.get("temperature") == sent
+
+
+def test_the_claude_client_is_bounded_by_the_shared_timeout_with_one_retry():
+    """With no limit of its own the SDK waits 600 s a try and tries three times, so a
+    request the provider stopped answering held its caller for many minutes."""
+    client = UnifiedLLMClient(config={"claude_api_key": "test-key"}).claude_client
+    assert client.timeout.read == 120.0 and client.timeout.connect == 10.0
+    assert client.max_retries == 1
+
+    tuned = UnifiedLLMClient(config={
+        "claude_api_key": "test-key", "llm_timeout": 240, "claude_max_retries": 0,
+    }).claude_client
+    assert tuned.timeout.read == 240.0 and tuned.max_retries == 0

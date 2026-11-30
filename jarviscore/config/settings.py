@@ -74,6 +74,9 @@ class Settings(BaseSettings):
     llm_timeout: float = 120.0
     # Connecting (TCP + TLS) gets its own short limit; the SDK retries a failed connect.
     llm_connect_timeout: float = 10.0
+    # Times the Anthropic SDK asks again after a timeout or a retryable error (its
+    # default is two, each waiting up to LLM_TIMEOUT).
+    claude_max_retries: int = 1
     # Seconds an idle provider connection is kept for the next call. The SDKs
     # default to 5 s, shorter than the tool work between agent turns, so most
     # calls paid a new TCP + TLS handshake (about 1 s to a distant region).
