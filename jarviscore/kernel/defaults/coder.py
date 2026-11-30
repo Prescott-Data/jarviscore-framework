@@ -1941,21 +1941,17 @@ capability; if one fails, report what failed.
         if not system or not self.code_registry:
             return atoms
         requested_effect = str(self._run_context.get("effect") or "").strip()
-        allowed_effects = {
-            "read": {"read"},
-            "propose": {"read"},
-            "write": {"read", "write"},
-            # A step that reaches other people is offered the atoms that write as well:
-            # what reaches them is often a record that is created (a calendar event with
-            # guests emails the invitation; the atom that makes it declares "write").
-            # Offered only "notify" atoms, a step asked to send a calendar invitation
-            # found no tool that creates the event and said it could not be done. What an
-            # offered atom may do without the person's yes is the approval policy's to
-            # say, call by call; offering it grants nothing.
-            "notify": {"read", "write", "notify"},
-            "destructive": {"read", "destructive"},
-            "final_response": {"read"},
-        }.get(requested_effect)
+        # A step is offered every atom whose effect ranks at or below its own in
+        # EFFECT_ORDER. What an offered atom may do without the person's yes is still the
+        # approval policy's to decide, call by call; offering grants nothing. A final
+        # response only reads; a step with no effect named is offered every atom.
+        from jarviscore.control.operations import EFFECT_ORDER, effect_rank
+
+        ceiling: Optional[int] = None
+        if requested_effect == "final_response":
+            ceiling = effect_rank("read")
+        elif requested_effect in EFFECT_ORDER:
+            ceiling = effect_rank(requested_effect)
         for entry in self.code_registry.get_functions_by_system(system):
             name = entry.get("function_name")
             code = self.code_registry.get_function_code(name) if name else None
@@ -1966,7 +1962,7 @@ capability; if one fails, report what failed.
             # Only the current shape is offered; a legacy atom cannot be called.
             if not contract.ok or atom is None or atom.legacy:
                 continue
-            if allowed_effects is not None and atom.policy.effect not in allowed_effects:
+            if ceiling is not None and effect_rank(atom.policy.effect) > ceiling:
                 continue
             atoms[name] = atom
         return atoms
