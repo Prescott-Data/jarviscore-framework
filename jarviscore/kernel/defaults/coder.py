@@ -131,7 +131,8 @@ _EFFECT_REDIRECT_LIMIT = 2
 
 #: The name of the function a shipped atom may define to say what one call does.
 CONSEQUENCE_HOOK = "_consequence"
-#: The most characters of a call's own consequence put before a person.
+#: The most characters of a call's own consequence put before a person; a longer
+#: sentence is cut there and says so, with its full length.
 _CONSEQUENCE_CHARS = 1500
 
 
@@ -148,7 +149,7 @@ def _consequence_hook(source: str):
     try:
         exec(compile(source, "<shipped atom>", "exec"), namespace)  # noqa: S102
     except Exception as exc:  # noqa: BLE001 - an atom that does not load has no hook
-        logger.debug("Atom source did not load for its consequence hook: %s", exc)
+        logger.warning("Atom source did not load for its consequence hook: %s", exc)
         return None
     hook = namespace.get(CONSEQUENCE_HOOK)
     return hook if callable(hook) else None
@@ -179,9 +180,11 @@ def consequence_as_called(atom, code: Optional[str], params: Dict[str, Any]) -> 
     try:
         said = " ".join(str(hook(dict(params or {})) or "").split())
     except Exception as exc:  # noqa: BLE001 - the atom itself will refuse such a call
-        logger.debug("%s could not word this call's consequence: %s", atom.name, exc)
+        logger.warning("%s could not word this call's consequence: %s", atom.name, exc)
         return declared
-    return said[:_CONSEQUENCE_CHARS] or declared
+    if len(said) > _CONSEQUENCE_CHARS:
+        return f"{said[:_CONSEQUENCE_CHARS]}\u2026 (cut; {len(said):,} characters in full)"
+    return said or declared
 
 
 def _acting_for_now() -> Optional[str]:

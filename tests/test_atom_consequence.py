@@ -62,16 +62,21 @@ def test_an_atom_the_package_does_not_ship_is_never_run_here(atom):
     assert consequence_as_called(atom, SEND, {"to": "a@example.com"}) == "Sends one email."
 
 
-def test_a_hook_that_fails_or_says_nothing_leaves_the_declared_sentence(atom, shipped):
+def test_a_hook_that_fails_or_says_nothing_leaves_the_declared_sentence(atom, shipped, caplog):
     for subject in ("boom", "silent"):
         assert consequence_as_called(atom, SEND, {"subject": subject}) == "Sends one email."
+    failed = [r for r in caplog.records if "could not word" in r.getMessage()]
+    assert len(failed) == 1 and failed[0].levelname == "WARNING"
 
 
-def test_a_long_sentence_is_cut_and_an_atom_without_a_hook_is_unchanged(
+def test_a_long_sentence_is_cut_visibly_and_an_atom_without_a_hook_is_unchanged(
     atom, shipped, monkeypatch,
 ):
     long = consequence_as_called(atom, SEND, {"to": "x" * 5000, "subject": "s"})
-    assert len(long) == 1500
+    full = len('Sends an email to . Subject: "s".') + 5000
+    assert long.startswith("Sends an email to xxx")
+    assert long.endswith(f"\u2026 (cut; {full:,} characters in full)")
+    assert long.index("\u2026") == 1500
     plain = SEND[:SEND.index("def _consequence")] + SEND[SEND.index("async def"):]
     monkeypatch.setattr(atom_contract, "shipped_source", lambda atom: plain)
     assert consequence_as_called(atom, plain, {"to": "a@example.com"}) == "Sends one email."
