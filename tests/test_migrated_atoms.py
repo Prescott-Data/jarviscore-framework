@@ -295,14 +295,16 @@ class TestProviderIdentityAndContentAtoms:
             }
 
         namespace = {"nexus_call": nexus_call}
-        exec(f"{source}\n\n{invocation(atom, {})}", namespace)
+        period = {"time_min": "2026-09-11T00:00:00+03:00", "time_max": "2026-09-12T00:00:00+03:00"}
+        exec(f"{source}\n\n{invocation(atom, period)}", namespace)
         result = await namespace["main"]()
 
-        event = result["events"][0]
-        assert event["attendees"][0]["email"] == "ephy@example.com"
-        assert event["organizer"]["self"] is True
+        event = result["data"]["events"][0]
+        guest = event["guests"][0]
+        assert (guest["email"], guest["response"]) == ("ephy@example.com", "needsAction")
+        assert event["organizer"] == "owner@example.com" and event["organized_by_me"] is True
         assert event["status"] == "confirmed"
-        assert event["htmlLink"] == "https://calendar.test/event-1"
+        assert event["html_link"] == "https://calendar.test/event-1"
 
     async def test_drive_export_uses_workspace_export_endpoint(self):
         with open(DRIVE_EXPORT_ATOM, encoding="utf-8") as handle:
@@ -755,11 +757,13 @@ class TestCalendarGuestsAreEmailed:
     without the invitation email. Both writes ask for the email unless the caller says not to
     (notify_guests), and the choice is part of what makes two calls the same call."""
 
-    async def _run(self, path, name, params):
+    async def _run(self, path, name, params, answer=None):
         calls = []
 
         async def nexus_call(method, url, **kwargs):
             calls.append((method, url, kwargs))
+            if answer is not None:
+                return await answer(method, url, **kwargs)
             return {"ok": True, "status_code": 200 if method == "POST" else 204,
                     "json": {"id": "ev1", "htmlLink": "https://calendar/ev1"}, "body": "", "headers": {}}
 
@@ -790,11 +794,27 @@ class TestCalendarGuestsAreEmailed:
         assert calls[0][2]["params"] == {}
 
     async def test_a_deletion_sends_the_cancellation(self):
-        result, calls = await self._run(
-            CALENDAR_DELETE_ATOM, "google_calendar_delete_event", {"event_id": "ev1"}
-        )
-        assert result["deleted"] is True
-        method, url, kwargs = calls[0]
+        calls = []
+
+        async def nexus_call(method, url, **kwargs):
+            calls.append((method, url, kwargs))
+            if method == "GET":  # the event is read first: it must be the one named
+                return {"ok": True, "status_code": 200, "body": "", "headers": {}, "json": {
+                    "id": "ev1", "summary": "Call", "organizer": {"self": True},
+                    "attendees": [{"email": "guest@example.com"}]}}
+            return {"ok": True, "status_code": 204, "json": None, "body": "", "headers": {}}
+
+        source = open(CALENDAR_DELETE_ATOM, encoding="utf-8").read()
+        atom = read_contract(
+            source, system="google_calendar", expected_name="google_calendar_delete_event").atom
+        namespace = {"nexus_call": nexus_call}
+        exec(  # noqa: S102 - the atom's own source, run as the sandbox runs it
+            f"{source}\n\n{invocation(atom, {'event_id': 'ev1', 'title': 'Call'})}", namespace)
+        result = await namespace["main"]()
+
+        assert result["data"]["cancelled"] is True
+        assert result["data"]["guests"] == ["guest@example.com"]
+        method, url, kwargs = calls[-1]
         assert method == "DELETE" and url.endswith("/events/ev1")
         assert kwargs["params"] == {"sendUpdates": "all"}
 
@@ -806,11 +826,21 @@ class TestCalendarGuestsAreEmailed:
              "notify_guests": False},
         )
         assert calls[0][2]["params"] == {"sendUpdates": "none"}
-        _, calls = await self._run(
+
+        async def read_then_delete(method, url, **kwargs):
+            if method == "GET":
+                return {"ok": True, "status_code": 200, "body": "", "headers": {}, "json": {
+                    "id": "ev1", "summary": "Call", "organizer": {"self": True},
+                    "attendees": [{"email": "guest@example.com"}]}}
+            return {"ok": True, "status_code": 204, "json": None, "body": "", "headers": {}}
+
+        result, calls = await self._run(
             CALENDAR_DELETE_ATOM, "google_calendar_delete_event",
-            {"event_id": "ev1", "notify_guests": False},
+            {"event_id": "ev1", "title": "Call", "notify_guests": False},
+            answer=read_then_delete,
         )
-        assert calls[0][2]["params"] == {"sendUpdates": "none"}
+        assert calls[-1][0] == "DELETE" and calls[-1][2]["params"] == {"sendUpdates": "none"}
+        assert result["data"]["guests_emailed"] is False
 
     def test_whether_guests_are_emailed_is_part_of_the_call_s_identity(self):
         for path, name in ((CALENDAR_CREATE_ATOM, "google_calendar_create_event"),
