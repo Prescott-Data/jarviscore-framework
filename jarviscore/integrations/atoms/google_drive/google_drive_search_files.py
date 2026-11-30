@@ -51,6 +51,8 @@ async def google_drive_search_files(
     Returns `files`, most recently changed first (by relevance when `text` is given):
     each with `id` (what the reading tools take), `name`, `kind`, `modified`, `owner`,
     `link`, and `shared_drive` true for a file in a shared drive.
+    Read a "doc" with google_drive_get_document (every tab, tables), and any other file
+    with google_drive_read_file.
     https://developers.google.com/workspace/drive/api/reference/rest/v3/files/list
     """
     wanted = str(kind or "").strip().lower()

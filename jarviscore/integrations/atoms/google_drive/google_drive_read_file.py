@@ -41,8 +41,12 @@ async def google_drive_read_file(file_id: str, offset: int = 0, max_chars: int =
 
     Returns `text` (at most `max_chars`, 8500 at most), `length` (of the whole file),
     `offset`, and `next_offset` when there is more: call again with it as `offset` for the
-    next page. Also `name`, `kind` and `link`. For a Google Doc with tabs, or one that
-    is long, google_drive_get_document reads it a tab at a time.
+    next page. Also `name`, `kind` and `link`.
+
+    For a Google Doc, google_drive_get_document is the better reader: it gives every tab
+    (a tab at a time, with a list of them all), tables and smart chips, where this atom
+    gives the Doc's plain-text export. Use this one for Slides, the first tab of a Sheet
+    and text files.
     https://developers.google.com/workspace/drive/api/reference/rest/v3/files/export
     """
     file_id = str(file_id or "").strip()
