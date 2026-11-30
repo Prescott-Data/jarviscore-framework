@@ -31,6 +31,18 @@ All notable changes to JarvisCore Framework are documented here. This project fo
 
 ---
 
+## Unreleased
+
+### Added
+
+- Gmail atoms that read: `gmail_list_headers` (a page of messages' headers),
+  `gmail_read_thread` (a conversation a page of messages at a time, newest page first,
+  with quoted text left out unless `include_quoted`), `gmail_list_drafts`,
+  `gmail_list_labels` and `gmail_find_correspondents` (who a name is on the person's
+  mail).
+
+---
+
 ## 3.1.0 <span class="changelog-date">2026-11-29</span>
 
 <div class="changelog-meta" markdown>
