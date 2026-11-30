@@ -126,8 +126,15 @@ def anthropic_tools(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     ]
 
 
-def anthropic_tool_choice(tool_choice: Any, parallel_tool_calls: Optional[bool]) -> Dict[str, Any]:
+def anthropic_tool_choice(
+    tool_choice: Any, parallel_tool_calls: Optional[bool], forceable: bool = True,
+) -> Dict[str, Any]:
+    """Anthropic's tool_choice. A model that refuses forced tool use (``forceable=False``,
+    declared in LLM_MODEL_TOOL_CHOICE) is asked with ``auto`` where ``any`` was meant; a turn
+    that answers in text instead is a raw turn, which callers already handle."""
     choice = {"required": "any", "auto": "auto", "none": "none"}.get(tool_choice, "auto")
+    if choice == "any" and not forceable:
+        choice = "auto"
     selected: Dict[str, Any] = {"type": choice}
     if parallel_tool_calls is False and choice != "none":
         selected["disable_parallel_tool_use"] = True

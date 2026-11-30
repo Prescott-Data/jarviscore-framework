@@ -218,6 +218,20 @@ TOKEN_PRICING = {
     "claude-opus-4": {"input": 15.00, "output": 75.00, "cached": 3.75},
     "claude-sonnet-4": {"input": 3.00, "output": 15.00, "cached": 0.75},
     "claude-haiku-3.5": {"input": 1.00, "output": 5.00, "cached": 0.25},
+    # Claude 4.7 and later (Anthropic first-party rates; cached = cache reads)
+    "claude-fable-5-2": {"input": 8.00, "output": 40.00, "cached": 0.20},
+    "claude-mythos-5-2": {"input": 8.00, "output": 40.00, "cached": 0.20},
+    "claude-fable-5-1": {"input": 10.00, "output": 50.00, "cached": 0.25},
+    "claude-mythos-5-1": {"input": 10.00, "output": 50.00, "cached": 0.25},
+    "claude-fable-5": {"input": 10.00, "output": 50.00, "cached": 1.00},
+    "claude-opus-5-5": {"input": 4.00, "output": 20.00, "cached": 0.20},
+    "claude-opus-5": {"input": 5.00, "output": 25.00, "cached": 0.50},
+    "claude-opus-4-8": {"input": 5.00, "output": 25.00, "cached": 0.50},
+    "claude-opus-4-7": {"input": 5.00, "output": 25.00, "cached": 0.50},
+    "claude-sonnet-5-5": {"input": 2.00, "output": 10.00, "cached": 0.10},
+    "claude-sonnet-5": {"input": 2.00, "output": 10.00, "cached": 0.20},
+    # Prompts up to 100K tokens; longer ones bill at $0.50 / $2.50 (declare in LLM_PRICES).
+    "claude-haiku-5-5": {"input": 0.10, "output": 0.50, "cached": 0.01},
 }
 
 _DEFAULT_PRICING = {"input": 3.0, "output": 15.0}
@@ -585,6 +599,20 @@ class UnifiedLLMClient:
             return None
         level = requested or declared[model or ""]
         return str(level).lower() if level else None
+
+    def _takes_sampling(self, model: Optional[str]) -> bool:
+        """Whether this model may be sent a temperature: not when LLM_MODEL_SAMPLING declares
+        it false (a model that refuses sampling parameters); an undeclared model may."""
+        declared = self.config.get("llm_model_sampling") or {}
+        return declared.get(model or "", True) is not False
+
+    def _takes_forced_tool_use(self, model: Optional[str]) -> bool:
+        """Whether this model may be asked to call a tool (required tool choice).
+
+        A model declared ``"auto"`` in LLM_MODEL_TOOL_CHOICE refuses forced tool use, so it
+        is asked with ``auto``; an undeclared model takes whatever it is asked."""
+        declared = self.config.get("llm_model_tool_choice") or {}
+        return str(declared.get(model or "", "")).lower() != "auto"
 
     def carries_native_tools(self, model: Optional[str] = None) -> bool:
         """Whether every provider this call could fall back to carries native tool calls.
@@ -1529,12 +1557,14 @@ class UnifiedLLMClient:
         if tools:
             request_kwargs["tools"] = native_tools.anthropic_tools(tools)
             request_kwargs["tool_choice"] = native_tools.anthropic_tool_choice(
-                tool_choice, parallel_tool_calls
+                tool_choice, parallel_tool_calls,
+                forceable=self._takes_forced_tool_use(model),
             )
 
         # Current Claude models refuse sampling parameters: a temperature is sent only when
-        # the call or LLM_TEMPERATURE set one.
-        if temperature_set:
+        # the call or LLM_TEMPERATURE set one, and never to a model declared not to take one
+        # (LLM_MODEL_SAMPLING), since framework calls name one of their own.
+        if temperature_set and self._takes_sampling(model):
             request_kwargs["temperature"] = temperature
 
         # Claude's depth of thought is its effort.
