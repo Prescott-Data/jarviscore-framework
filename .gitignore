@@ -90,3 +90,6 @@ examples/investment_committee/data/
 
 # Social card render cache
 .cache/
+
+# Local scratch files
+.tmp/
