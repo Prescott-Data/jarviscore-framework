@@ -17,7 +17,10 @@ def create_coder_sandbox(*args, **kwargs):
     return _create_coder_sandbox(*args, **kwargs)
 
 
-def test_local_process_execution_fails_closed_by_default(tmp_path):
+def test_local_process_execution_fails_closed_without_confinement(tmp_path, monkeypatch):
+    import jarviscore.execution.isolation as isolation
+
+    monkeypatch.setattr(isolation, "confinement_prefix", lambda *args: None)
     sandbox = _create_coder_sandbox(workspace_dir=tmp_path)
 
     with pytest.raises(BashPermissionError, match="Local process execution is disabled"):
@@ -144,7 +147,7 @@ def test_workspace_run_accepts_explicit_domain_commands(tmp_path, monkeypatch):
     monkeypatch.setattr(
         sandbox._bash,
         "_run",
-        lambda command, cwd=None: {
+        lambda command, cwd=None, *, command_prefix=None: {
             "success": True,
             "stdout": command,
             "stderr": "",

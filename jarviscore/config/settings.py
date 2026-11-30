@@ -74,9 +74,8 @@ class Settings(BaseSettings):
     llm_timeout: float = 120.0
     # Connecting (TCP + TLS) gets its own short limit; the SDK retries a failed connect.
     llm_connect_timeout: float = 10.0
-    # Claude's whole reply is waited for, thinking included, so its limit is longer; with
-    # none set the SDK waited ten minutes a try, three tries, on a request left unanswered.
-    claude_timeout: float = 240.0
+    # Times the Anthropic SDK asks again after a timeout or a retryable error (its
+    # default is two, each waiting up to LLM_TIMEOUT).
     claude_max_retries: int = 1
     # Seconds an idle provider connection is kept for the next call. The SDKs
     # default to 5 s, shorter than the tool work between agent turns, so most
@@ -113,9 +112,24 @@ class Settings(BaseSettings):
     # bill hidden reasoning against it; declare their ceilings below instead.
     llm_default_max_tokens: int = 4000
     # Declared completion-token ceiling per model or deployment name, e.g.
-    # LLM_MODEL_OUTPUT_LIMITS='{"gpt-5.2-chat": 128000}'. Declared models get
+    # LLM_MODEL_OUTPUT_LIMITS='{"gpt-5.2-chat": 32000}' (it must leave room in the model's
+    # context window, LLM_MODEL_CONTEXT_WINDOWS). Declared models get
     # their full ceiling, bounded by the remaining workflow budget.
     llm_model_output_limits: Dict[str, int] = Field(default_factory=dict)
+    # Declared context window per model or deployment name, in tokens, e.g.
+    # LLM_MODEL_CONTEXT_WINDOWS='{"gemini-2.5-pro": 1048576}'. An agent keeps everything
+    # it has done in a step in view while it fits this; an undeclared model is given
+    # llm_default_context_window.
+    llm_model_context_windows: Dict[str, int] = Field(default_factory=dict)
+    llm_default_context_window: int = 128_000
+    # Declared reasoning level per model or deployment name ("low", "medium", "high"), e.g.
+    # LLM_MODEL_REASONING_LEVELS='{"gemini-3-pro": "low"}'. It is sent with every call
+    # to that model: as Gemini's thinking level on the Gemini and Vertex AI providers, and
+    # as the standard reasoning effort on an OpenAI-style endpoint (Azure, or a gateway
+    # that fronts other providers), and as Claude's effort. A call or role may name its own level
+    # (generate(reasoning=...), kernel_role_profiles), which wins; only a model declared here takes
+    # one. An undeclared model is sent none and decides for itself.
+    llm_model_reasoning_levels: Dict[str, str] = Field(default_factory=dict)
     # Price per 1M tokens for models the built-in table lacks, or to override it, e.g.
     # LLM_PRICES='{"gpt-5.6-luna": {"input": 1.25, "output": 10.0, "cached": 0.125}}'.
     llm_prices: Dict[str, Dict[str, float]] = Field(default_factory=dict)

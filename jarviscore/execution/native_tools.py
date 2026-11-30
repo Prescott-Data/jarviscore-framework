@@ -250,6 +250,13 @@ def genai_contents(messages: List[Dict[str, Any]], types: Any) -> Tuple[Optional
             add("model", parts)
         else:
             add("user", media(content))
+    # Vertex refuses a user turn whose text follows its function responses ("Requests ending
+    # with a model turn are not supported"), so a turn's text goes first; the responses keep
+    # their order and nothing is dropped.
+    for turn in contents:
+        if turn.role == "user" and any(part.function_response for part in turn.parts):
+            turn.parts = ([part for part in turn.parts if not part.function_response]
+                          + [part for part in turn.parts if part.function_response])
     return ("\n\n".join(system) or None), contents
 
 

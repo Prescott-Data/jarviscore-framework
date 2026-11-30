@@ -694,6 +694,39 @@ async def test_azure_chat_sends_the_threaded_turn_without_foreign_keys():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("declared,sent", [
+    ({"gemini-4-hydrogen": "low"}, "low"),
+    ({"another-model": "low"}, None),
+    ({}, None),
+])
+async def test_a_declared_reasoning_level_goes_with_every_openai_style_call(declared, sent):
+    """A model reached through an OpenAI-style endpoint (Azure, or a gateway that fronts
+    Gemini, Claude and others) is sent its declared level as the standard reasoning effort;
+    the endpoint turns it into the provider's own setting. Undeclared, nothing is sent."""
+    llm = _bare_client(azure_deployment="gemini-4-hydrogen", llm_model_reasoning_levels=declared)
+    create = AsyncMock(return_value=_fake_azure_response("ok"))
+    llm.azure_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+
+    await llm._call_azure([{"role": "user", "content": "hello"}], 0.0, 10)
+
+    assert create.await_args.kwargs.get("reasoning_effort") == sent
+
+
+@pytest.mark.asyncio
+async def test_a_declared_reasoning_level_goes_with_a_responses_call():
+    llm = _bare_client(azure_deployment="gpt-5.1-codex",
+                       llm_model_reasoning_levels={"gpt-5.1-codex": "medium"})
+    response = SimpleNamespace(output_text="ok", output=[], status="completed",
+                               usage=SimpleNamespace(input_tokens=1, output_tokens=1, total_tokens=2))
+    create = AsyncMock(return_value=response)
+    llm.azure_client = SimpleNamespace(responses=SimpleNamespace(create=create))
+
+    await llm._call_azure([{"role": "user", "content": "hello"}], 0.0, 10)
+
+    assert create.await_args.kwargs.get("reasoning") == {"effort": "medium"}
+
+
+@pytest.mark.asyncio
 async def test_azure_responses_carries_function_calls_and_their_outputs():
     llm = _bare_client(azure_deployment="gpt-5.1-codex")
     response = SimpleNamespace(
@@ -788,10 +821,11 @@ async def test_genai_carries_function_calls_with_their_signatures():
     call_part = contents[1].parts[0]
     assert call_part.function_call.name == "search" and call_part.function_call.id == "call_1"
     assert call_part.thought_signature == b"signature"
-    response_part = contents[2].parts[0]
+    # A turn's text precedes its function responses: Vertex refuses text after them.
+    assert contents[2].parts[0].text == "next turn"
+    response_part = contents[2].parts[1]
     assert response_part.function_response.name == "search"
     assert response_part.function_response.response == {"output": "revenue was 5"}
-    assert contents[2].parts[1].text == "next turn"
 
     (call,) = result["tool_calls"]
     assert call["name"] == "search" and call["arguments"] == '{"query": "profit"}'
@@ -892,10 +926,13 @@ def test_vertex_ai_provider_detected():
         )
         assert llm.vertex_ai_client is fake_client
         assert llm.vertex_ai_model == 'gemini-2.5-flash'
+        from google.genai import types
+
         mock_genai.Client.assert_called_once_with(
             vertexai=True,
             project='test-gcp-project',
             location='us-central1',
+            http_options=types.HttpOptions(timeout=120_000),
         )
 
 
@@ -967,6 +1004,67 @@ async def test_vertex_ai_generate_returns_correct_shape():
     assert result['model'] == 'gemini-2.5-flash'
     assert 'cost_usd' in result
     assert 'duration_seconds' in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("declared,sent", [
+    ({"gemini-2.5-flash": "low"}, {"thinking_level": "LOW"}),
+    ({"another-model": "low"}, None),
+    ({}, None),
+])
+async def test_a_models_declared_reasoning_level_is_sent_with_every_call(declared, sent):
+    """How long a reasoning model thinks is declared per model, like its output ceiling
+    and context window. An undeclared model is sent nothing and decides for itself."""
+    fake_response = MagicMock()
+    fake_response.text = "Hello"
+    fake_response.candidates = []
+    usage = MagicMock()
+    usage.prompt_token_count = usage.candidates_token_count = 1
+    usage.thoughts_token_count = 0
+    usage.total_token_count = 2
+    fake_response.usage_metadata = usage
+    fake_client = MagicMock()
+    fake_client.aio.models.generate_content = AsyncMock(return_value=fake_response)
+
+    with patch.object(_llm_module, 'GEMINI_AVAILABLE', True), \
+         patch.object(_llm_module, 'genai', create=True) as mock_genai:
+        mock_genai.Client.return_value = fake_client
+        llm = UnifiedLLMClient(config={**_vertex_config(),
+                                       "llm_model_reasoning_levels": declared})
+        await llm.generate(prompt="Hello", temperature=0.5, max_tokens=100)
+
+    config = fake_client.aio.models.generate_content.call_args.kwargs["config"]
+    assert config.get("thinking_config") == sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured,passed,sent", [
+    ({"llm_temperature": 0.0}, {}, 0.0),          # the deployment's setting, when a call names none
+    ({"llm_temperature": 0.0}, {"temperature": 0.4}, 0.4),  # a call that names one keeps it
+    ({}, {}, 0.7),                                # undeclared: the documented default
+])
+async def test_a_call_that_names_no_temperature_uses_the_configured_one(configured, passed, sent):
+    """LLM_TEMPERATURE is the sampling temperature for every call that does not set its
+    own: an agent's turns are as repeatable as the deployment declares."""
+    fake_response = MagicMock()
+    fake_response.text = "Hello"
+    fake_response.candidates = []
+    usage = MagicMock()
+    usage.prompt_token_count = usage.candidates_token_count = 1
+    usage.thoughts_token_count = 0
+    usage.total_token_count = 2
+    fake_response.usage_metadata = usage
+    fake_client = MagicMock()
+    fake_client.aio.models.generate_content = AsyncMock(return_value=fake_response)
+
+    with patch.object(_llm_module, 'GEMINI_AVAILABLE', True), \
+         patch.object(_llm_module, 'genai', create=True) as mock_genai:
+        mock_genai.Client.return_value = fake_client
+        llm = UnifiedLLMClient(config={**_vertex_config(), **configured})
+        await llm.generate(prompt="Hello", max_tokens=100, **passed)
+
+    config = fake_client.aio.models.generate_content.call_args.kwargs["config"]
+    assert config["temperature"] == sent
 
 
 @pytest.mark.asyncio
@@ -1179,14 +1277,147 @@ async def test_with_no_provider_configured_the_error_says_what_to_set():
     assert "AZURE_API_KEY" in str(raised.value) and "jarviscore check" in str(raised.value)
 
 
-def test_the_claude_client_has_a_time_limit_and_one_retry():
+@pytest.mark.asyncio
+async def test_when_every_provider_fails_the_last_provider_error_is_the_cause():
+    """Callers decide whether to retry later (outage) or give up (bad request) from the
+    provider's own error, so the summary error must carry it rather than only its text."""
+    llm = UnifiedLLMClient.__new__(UnifiedLLMClient)
+    llm.config = {"llm_max_retries_429": 0}
+    llm.provider_order = [LLMProvider.AZURE]
+    outage = ConnectionError("Connection error.")
+    llm._dispatch = AsyncMock(side_effect=outage)
+    with pytest.raises(RuntimeError, match="All LLM providers failed") as raised:
+        await llm._generate_inner([{"role": "user", "content": "hi"}], 0.0, 10)
+    assert raised.value.__cause__ is outage
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cause,outage", [
+    (ConnectionError("Connection error."), True),
+    (TimeoutError(), True),
+    (SimpleNamespace, None),
+])
+async def test_an_unreachable_provider_is_a_resumable_interruption_not_a_failure(cause, outage):
+    """Agents checkpoint and continue on a resumable interruption; a provider that is down
+    must take that path, while a refused request still fails."""
+    from jarviscore.orchestration.budget import ProviderUnavailable, WorkflowBudgetExceeded
+
+    def status(code):
+        error = RuntimeError(f"Error code: {code}")
+        error.status_code = code
+        return error
+
+    cases = [(cause, outage)] if outage is not None else [
+        (status(503), True), (status(429), True), (status(502), True),
+        (status(400), False), (status(422), False), (ValueError("bad"), False),
+    ]
+    for error, expected in cases:
+        llm = UnifiedLLMClient.__new__(UnifiedLLMClient)
+        llm.config = {"llm_max_retries_429": 0, "llm_429_base_delay": 0}
+        llm.provider_order = [LLMProvider.AZURE]
+        llm._dispatch = AsyncMock(side_effect=error)
+        with pytest.raises(RuntimeError, match="All LLM providers failed") as raised:
+            await llm._generate_inner([{"role": "user", "content": "hi"}], 0.0, 10)
+        assert isinstance(raised.value, ProviderUnavailable) is expected
+        if expected:
+            assert isinstance(raised.value, WorkflowBudgetExceeded)
+            assert raised.value.recoverable
+        assert raised.value.__cause__ is error
+
+
+# ── A call may name its own reasoning level ────────────────────────────────────
+
+def _claude_response():
+    return SimpleNamespace(content=[SimpleNamespace(type="text", text="ok")],
+                           usage=SimpleNamespace(input_tokens=1, output_tokens=1),
+                           stop_reason="end_turn", stop_sequence=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("declared,requested,sent", [
+    ({"claude-opus-5-5": "medium"}, None, {"effort": "medium"}),
+    ({"claude-opus-5-5": "medium"}, "low", {"effort": "low"}),
+    ({}, "high", None),  # a model not declared to take a level is never sent one
+    ({}, None, None),
+])
+async def test_claude_is_sent_the_calls_reasoning_level_as_its_effort(declared, requested, sent):
+    """Claude's depth of thought is its effort; the call's own level wins over the model's,
+    and only a model declared to take a level is sent one."""
+    llm = _bare_client(claude_model="claude-opus-5-5", llm_model_reasoning_levels=declared)
+    create = MagicMock(return_value=_claude_response())
+    llm.claude_client = SimpleNamespace(messages=SimpleNamespace(create=create))
+
+    await llm._call_claude([{"role": "user", "content": "hi"}], 0.0, 10,
+                           **({"reasoning": requested} if requested else {}))
+
+    assert create.call_args.kwargs.get("output_config") == sent
+
+
+@pytest.mark.asyncio
+async def test_a_calls_reasoning_level_wins_on_openai_style_endpoints():
+    llm = _bare_client(azure_deployment="gemini-4-hydrogen",
+                       llm_model_reasoning_levels={"gemini-4-hydrogen": "medium"})
+    create = AsyncMock(return_value=_fake_azure_response("ok"))
+    llm.azure_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+
+    await llm._call_azure([{"role": "user", "content": "hi"}], 0.0, 10, reasoning="low")
+
+    assert create.await_args.kwargs.get("reasoning_effort") == "low"
+
+
+@pytest.mark.asyncio
+async def test_a_calls_reasoning_level_wins_on_gemini():
+    fake_response = MagicMock()
+    fake_response.text = "Hello"
+    fake_response.candidates = []
+    usage = MagicMock()
+    usage.prompt_token_count = usage.candidates_token_count = 1
+    usage.thoughts_token_count = 0
+    usage.total_token_count = 2
+    fake_response.usage_metadata = usage
+    fake_client = MagicMock()
+    fake_client.aio.models.generate_content = AsyncMock(return_value=fake_response)
+
+    with patch.object(_llm_module, 'GEMINI_AVAILABLE', True), \
+         patch.object(_llm_module, 'genai', create=True) as mock_genai:
+        mock_genai.Client.return_value = fake_client
+        llm = UnifiedLLMClient(config={**_vertex_config(),
+                                       "llm_model_reasoning_levels": {"gemini-2.5-flash": "medium"}})
+        await llm.generate(prompt="Hello", max_tokens=100, reasoning="low")
+
+    config = fake_client.aio.models.generate_content.call_args.kwargs["config"]
+    assert config.get("thinking_config") == {"thinking_level": "LOW"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("passed,configured,sent", [
+    ({}, None, None),                       # nobody set one: none is sent
+    ({}, 0.0, 0.0),                         # the deployment set one
+    ({"temperature": 0.3}, None, 0.3),      # the call set one
+])
+async def test_claude_is_sent_a_temperature_only_when_one_was_set(passed, configured, sent):
+    """Current Claude models refuse sampling parameters; an unset temperature is not invented."""
+    llm = UnifiedLLMClient.__new__(UnifiedLLMClient)
+    llm.config = {"claude_model": "claude-opus-5-5", "llm_temperature": configured}
+    llm.provider_order = [_llm_module.LLMProvider.CLAUDE]
+    llm._governor = None
+    llm._semaphore = None
+    create = MagicMock(return_value=_claude_response())
+    llm.claude_client = SimpleNamespace(messages=SimpleNamespace(create=create))
+
+    await llm.generate(messages=[{"role": "user", "content": "hi"}], max_tokens=10, **passed)
+
+    assert create.call_args.kwargs.get("temperature") == sent
+
+
+def test_the_claude_client_is_bounded_by_the_shared_timeout_with_one_retry():
     """With no limit of its own the SDK waits 600 s a try and tries three times, so a
     request the provider stopped answering held its caller for many minutes."""
     client = UnifiedLLMClient(config={"claude_api_key": "test-key"}).claude_client
-    assert client.timeout.read == 240.0 and client.timeout.connect == 10.0
+    assert client.timeout.read == 120.0 and client.timeout.connect == 10.0
     assert client.max_retries == 1
 
     tuned = UnifiedLLMClient(config={
-        "claude_api_key": "test-key", "claude_timeout": 90, "claude_max_retries": 0,
+        "claude_api_key": "test-key", "llm_timeout": 240, "claude_max_retries": 0,
     }).claude_client
-    assert tuned.timeout.read == 90.0 and tuned.max_retries == 0
+    assert tuned.timeout.read == 240.0 and tuned.max_retries == 0
