@@ -31,6 +31,22 @@ All notable changes to JarvisCore Framework are documented here. This project fo
 
 ---
 
+## Unreleased
+
+### Changed
+
+- **Breaking:** `google_drive_search_files` takes plain terms (`name`, `text`, `kind`)
+  as well as Drive's own `query`, looks in shared drives, and returns
+  `{success, data, error}`: the files and `next_page_token` move from the top level to
+  `data["files"]` and `data["next_page_token"]`, and `page_size` defaults to 20 (was 100).
+- **Breaking:** `google_drive_share_file` requires the file's `name` with its id and
+  refuses when they differ. Its result no longer carries `file_id` or Google's raw
+  permission in `data`: `data` is `shared_with`, `role`, `name`, `link` and `emailed`.
+- New `google_drive_read_file`: reads a Drive file as text a page at a time, by what the
+  file is. For a Google Doc, `google_drive_get_document` reads every tab.
+
+---
+
 ## 3.1.0 <span class="changelog-date">2026-11-29</span>
 
 <div class="changelog-meta" markdown>
