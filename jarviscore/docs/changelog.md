@@ -31,6 +31,104 @@ All notable changes to JarvisCore Framework are documented here. This project fo
 
 ---
 
+## 3.1.0 <span class="changelog-date">2026-11-29</span>
+
+<div class="changelog-meta" markdown>
+<a class="changelog-release-link" href="https://github.com/Prescott-Data/jarviscore-framework/releases/tag/v3.1.0" target="_blank" rel="noopener noreferrer">View release on GitHub →</a>
+</div>
+
+Reasoning levels on every provider, an agent's view sized by its model, provider outages that
+pause work instead of failing it, and Gemini tool turns that replay. Upgrading: if you set
+`SUBAGENT_TURN_RESULT_WINDOW` or `SUBAGENT_THREAD_RESULT_BUDGET`, remove them and declare
+`LLM_MODEL_CONTEXT_WINDOWS`; a turn's prompt can now be much larger on a large-window model.
+
+### Changed
+
+- `LLM_TEMPERATURE` is now applied: a call that names no temperature, as an agent's
+  turns do, uses it. Before, the setting was documented but never read and those calls
+  sampled at 0.7.
+- A reasoning model's level is declared per model with `LLM_MODEL_REASONING_LEVELS`
+  and sent with every call to it: Gemini's thinking level on the Gemini and Vertex AI
+  providers, the standard reasoning effort on an OpenAI-style endpoint (Azure or a
+  gateway), Claude's effort on the Anthropic provider. A call may name its own level
+  (`generate(reasoning=...)`), which wins over the declared one. Undeclared models decide
+  for themselves, as before.
+- **A provider outage pauses work instead of failing it.** When every provider is away
+  (connection error, timeout, 408/425/429/5xx/529), the step waits as `waiting_for_provider`
+  and resumes, with the wait doubling from one minute to fifteen; it does not spend the step's
+  epoch limit. `ProviderUnavailable` is the new exception. See "When the model provider is
+  away" in the goal-execution guide.
+- A `final_response_passthrough` step forwards its dependency's `result_summary` unchanged, so
+  the producer's reply is the goal's answer rather than "Task completed".
+- **The coder's workspace commands run under OS confinement by default**, where they were
+  refused unless `ALLOW_UNSAFE_LOCAL_EXECUTION` was set; without confinement they are still
+  refused. See "Sandbox execution" in the production guide.
+- **Tools may declare a digest** (`register_tool(..., digest=fn)`): the line a successful
+  result establishes, kept in the agent's working state and shown once the result has left view.
+- A fetched page's publisher metadata (schema.org JSON-LD and description tags) is returned as
+  `publisher_metadata` and appended to `content` as a labelled section, so `content` is longer
+  on pages that carry it.
+- Search no longer fails to import on its own: `Mesh` is loaded lazily from `jarviscore.core`.
+- A file the coder sandbox refuses to collect (a link, a hard link, a path outside the
+  workspace) is reported in `artifacts` with `"error": "Not collected: …"` and is never read,
+  instead of disappearing from the result.
+- Claude is sent a temperature only when the call or `LLM_TEMPERATURE` set one: current Claude
+  models refuse sampling parameters, and an unset temperature was being sent as 0.7.
+- An output ceiling that fills a model's whole context window is refused with an error naming
+  `LLM_MODEL_CONTEXT_WINDOWS`, instead of leaving the agent a view of one token.
+- A tool argument typed as a list keeps its element type in the schema, and one that accepts
+  several types names each (`anyOf`).
+- A role's profile may carry a reasoning level (`kernel_role_profiles[role]["reasoning"]`),
+  sent with every call the role makes, the way it carries a model tier; a task may name its
+  own with `context["reasoning"]`.
+- **What an agent sees of its own work is sized by the model, not by fixed counts.**
+  The Kernel kept the last 10 exchanges and 120,000 characters of earlier results in
+  view whatever the model's context held, replaced an earlier result with a pointer
+  past that, and kept only the last 10 results readable. A step that read 100,000
+  characters of records lost them from view on a model with room for a million
+  tokens and read them again. Now everything a step has done stays in view, whole,
+  while it fits three quarters of the model's context window after its output
+  allowance. The window is declared per model with `LLM_MODEL_CONTEXT_WINDOWS`
+  (`LLM_DEFAULT_CONTEXT_WINDOW`, 128,000, for an undeclared model). Past it the
+  oldest whole turns leave until half the room is free, the agent is told a turn or
+  two before, and nothing in view is replaced by a pointer. Earlier results stay
+  readable with `read_turn_result` by total size alone.
+  `SUBAGENT_TURN_RESULT_WINDOW` and `SUBAGENT_THREAD_RESULT_BUDGET` no longer apply, and a
+  warning names them when they are still set. A turn's prompt can now be much larger than
+  before on a model with a large window (up to three quarters of it): set
+  `LLM_MODEL_CONTEXT_WINDOWS` to the window you want to pay for.
+- **A call repeated in one reply runs once**, and the same reply's parallel calls
+  count as one turn.
+- **A chat surface chooses what it shows of the feed by kind** (`ChatSurface.show_item`). The
+  conversation passes each feed line's `FeedItem`, whose `kind` is the room event type or
+  `progress`; the default calls `say` as before, and a surface may return `""` to post nothing.
+  The hello a room posts on a new surface goes through it as `surface.connected`. (#291)
+
+### Fixed
+
+- **`google_drive_get_document` reads every tab.** A document with tabs came back as its first
+  tab, reported as the whole document. The first tab is still returned by default, with `tabs`
+  (each tab's id, title and size) and a `note` naming what was left out; `tab=<title or id>`
+  reads another and `tab="all"` reads every one. Tables, tables of contents, rich links and
+  person chips are read. (#301)
+- **The trace scrubber masks credentials under quoted keys** (JSON text, and JSON held in a
+  string), adds `client_secret` and `private_key`, and masks credentials known by their shape
+  wherever they sit: PEM private keys, JWTs and common provider prefixes. (#302)
+- **An atom's "already ran" record is kept inside its workflow.** It was keyed by the atom and
+  its idempotency fields alone, so a later, separate request for the same write was told it had
+  already run. Retries within a workflow are still recognised; records written before the
+  upgrade are under the old key, so one retry that straddles it could repeat a write. (#305)
+
+- **`LLM_TIMEOUT` bounds Gemini and Vertex AI calls.** The google-genai clients were
+  built without a timeout and waited for a response with no limit.
+
+- **Standalone internet search imports.** Importing `InternetSearch` before the
+  Mesh or Kernel no longer enters a circular import through the default
+  researcher. Core helpers no longer eagerly load the Mesh; the public `Mesh`
+  and `MeshMode` exports remain available on first access.
+
+---
+
 <div class="changelog-release" markdown>
 
 ## 3.0.1 <span class="changelog-date">2026-10-27</span>

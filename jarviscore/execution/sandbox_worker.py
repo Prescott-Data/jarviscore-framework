@@ -11,7 +11,7 @@ import socket
 import sys
 from pathlib import Path
 
-from jarviscore.execution.coder_sandbox import BashExecutor, GitHelper
+from jarviscore.execution.coder_sandbox import GitHelper
 
 
 def _jsonable(value):
@@ -164,13 +164,9 @@ async def execute(request: dict) -> dict:
     if request.get("browser"):
         return await execute_browser_code(request, rpc)
     mesh = MeshFacade(rpc)
-    bash = BashExecutor(
-        workspace,
-        timeout=int(request.get("bash_timeout", 120)),
-        allow_unsafe_local_execution=bool(
-            request.get("allow_unsafe_local_execution", False)
-        ),
-    )
+    def bash(command: str, *, cwd: str | None = None) -> dict:
+        return rpc.call("workspace_run", {"command": command, "cwd": cwd})
+
     git = GitHelper(bash, workspace)
 
     def blob_path(filename: str) -> Path:

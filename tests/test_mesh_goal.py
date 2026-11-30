@@ -1315,17 +1315,37 @@ async def test_hold_blocks_multi_system_effects_but_final_response_still_runs(mo
 
 
 @pytest.mark.asyncio
-async def test_final_response_can_pass_through_one_validated_dependency(monkeypatch):
+@pytest.mark.parametrize(
+    "source_output, reply",
+    [
+        ({"document_id": "deck-1", "status": "existing"}, None),
+        (
+            {"document_id": "deck-1", "status": "existing"},
+            "Found the requested deck; no changes made.",
+        ),
+        ({"answer": "Structured data wording"}, "The complete authored reply, with its caveat."),
+    ],
+)
+async def test_final_response_can_pass_through_one_validated_dependency(
+    monkeypatch, source_output, reply
+):
     store = MockRedisContextStore()
     monkeypatch.setattr(Mesh, "_init_redis", lambda self, settings: store)
     monkeypatch.setattr(Mesh, "_init_blob_storage", lambda self, settings: None)
     monkeypatch.setattr(Mesh, "_init_nexus", lambda self: None)
     monkeypatch.setattr(Mesh, "_init_athena", lambda self, settings: None)
     mesh = Mesh(config={"p2p_enabled": False, "distributed_poll_interval": 0.01})
-    mesh.add(CollateralPeer, agent_id="worker")
+    worker = mesh.add(CollateralPeer, agent_id="worker")
     responder = mesh.add(PassthroughResponsePeer, agent_id="responder")
-    artifact = {"document_id": "deck-1", "status": "existing"}
+    artifact = source_output
 
+    async def produce(task):
+        result = {"status": "success", "output": artifact}
+        if reply is not None:
+            result["result_summary"] = reply
+        return result
+
+    worker.execute_task = produce
     await mesh.start()
     store.publish_workflow(
         "wf-response-passthrough",
@@ -1333,12 +1353,19 @@ async def test_final_response_can_pass_through_one_validated_dependency(monkeypa
         obligations=[],
         steps=[
             {
-                "id": "find", "capability": "sales_collateral", "effect": "read",
-                "systems": [], "task": "Find collateral", "depends_on": [],
+                "id": "find",
+                "capability": "sales_collateral",
+                "effect": "read",
+                "systems": [],
+                "task": "Find collateral",
+                "depends_on": [],
             },
             {
-                "id": "respond", "capability": "final_response",
-                "effect": "final_response", "systems": [], "task": "Return collateral",
+                "id": "respond",
+                "capability": "final_response",
+                "effect": "final_response",
+                "systems": [],
+                "task": "Return collateral",
                 "depends_on": ["find"],
             },
         ],
@@ -1356,7 +1383,8 @@ async def test_final_response_can_pass_through_one_validated_dependency(monkeypa
     assert responder.received == []
     persisted = store.get_step_output("wf-response-passthrough", "respond")
     assert persisted["output"]["output"] == artifact
-    assert persisted["output"]["result_summary"] == "Task completed."
+    assert persisted["output"]["result_summary"] == (reply or "Task completed.")
+    assert source_output == artifact
 
 
 @pytest.mark.asyncio
