@@ -6,14 +6,15 @@ ATOM_POLICY = {
     "approval": "never",
     "idempotency_fields": [
         "summary", "start_datetime", "end_datetime", "calendar_id", "attendees", "video_call",
-        "recurrence",
+        "recurrence", "notify_guests",
     ],
-    "consequence": "Creates one Google Calendar event; guests are emailed the invitation.",
+    "consequence": "Creates one Google Calendar event; guests are emailed the invitation unless notify_guests is false.",
 }
 
 
-async def google_calendar_create_event(summary: str, start_datetime: str, end_datetime: str, description: str='', location: str='', attendees: list=None, calendar_id: str='primary', video_call: bool=False, time_zone: str='', recurrence: list=None, reminder_minutes: list=None) -> dict:
-    """Create one Google Calendar event; guests in `attendees` are emailed the invitation.
+async def google_calendar_create_event(summary: str, start_datetime: str, end_datetime: str, description: str='', location: str='', attendees: list=None, calendar_id: str='primary', video_call: bool=False, time_zone: str='', recurrence: list=None, reminder_minutes: list=None, notify_guests: bool=True) -> dict:
+    """Create one Google Calendar event; guests in `attendees` are emailed the invitation
+    unless `notify_guests` is false (the event still lands on their calendars).
     POST https://developers.google.com/workspace/calendar/api/v3/reference/events/insert
     `start_datetime` and `end_datetime` are full times with their UTC offset
     (2026-11-24T11:30:00-05:00). For an all-day event pass dates instead (2026-11-24):
@@ -66,7 +67,7 @@ async def google_calendar_create_event(summary: str, start_datetime: str, end_da
         payload['attendees'] = [{'email': e} for e in attendees]
         # Google emails guests only when asked: without sendUpdates the event lands on their
         # calendars silently and nobody gets the invitation.
-        params['sendUpdates'] = 'all'
+        params['sendUpdates'] = 'all' if notify_guests else 'none'
     if video_call is True:
         # Google makes the Meet link when the event asks for one and the request says it
         # carries conference data. The request id is the same for the same event, so a call

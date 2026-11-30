@@ -1172,6 +1172,8 @@ class RedisContextStore:
         *,
         planner_id: str = "",
         error: str = "",
+        not_before: Optional[float] = None,
+        provider_outages: Optional[int] = None,
     ) -> None:
         payload = {
             "status": status,
@@ -1179,6 +1181,10 @@ class RedisContextStore:
             "error": error,
             "updated_at": time.time(),
         }
+        if not_before is not None:
+            payload["not_before"] = not_before
+        if provider_outages is not None:
+            payload["provider_outages"] = provider_outages
         self._redis.set(
             f"workflow_planning_status:{workflow_id}",
             json.dumps(payload),
@@ -2045,6 +2051,9 @@ class RedisContextStore:
                 if data.get("status") != "pending":
                     pipe.unwatch()
                     return False
+                if float(data.get("not_before") or 0) > time.time():
+                    pipe.unwatch()
+                    return False  # Waiting out a provider outage.
                 graph = {
                     str(dependency_id): json.loads(value)
                     for dependency_id, value in pipe.hgetall(graph_key).items()
@@ -2460,6 +2469,63 @@ class RedisContextStore:
                     "step_id": step_id,
                     "agent_id": resume_agent_id,
                     "claim_id": claim_id,
+                    "timestamp": str(now),
+                })
+                pipe.expire(f"ledgers:{workflow_id}", self._ttl_seconds)
+                pipe.delete(lock_key)
+                pipe.execute()
+                return True
+            except redis.WatchError:
+                continue
+
+    def postpone_claimed_step(
+        self,
+        workflow_id: str,
+        step_id: str,
+        claim_id: str,
+        *,
+        resume_agent_id: str,
+        longest_wait: float = 900.0,
+    ) -> bool:
+        """Requeue a step whose model provider was away, after a wait that grows per outage.
+
+        The step resumes from its checkpoint; unlike an exhausted epoch this spends no
+        execution epoch, because nothing about the work was wrong.
+        """
+        lock_key = f"step_lock:{workflow_id}:{step_id}"
+        graph_key = f"workflow_graph:{workflow_id}"
+        cancelled_key = f"workflow_cancelled:{workflow_id}"
+        pipe = self._redis.pipeline()
+        while True:
+            try:
+                pipe.watch(lock_key, graph_key, cancelled_key)
+                if pipe.exists(cancelled_key) or pipe.get(lock_key) != claim_id:
+                    pipe.unwatch()
+                    return False
+                raw = pipe.hget(graph_key, step_id)
+                if raw is None:
+                    pipe.unwatch()
+                    return False
+                data = json.loads(raw)
+                now = time.time()
+                outages = int(data.get("provider_outages") or 0) + 1
+                data.update({
+                    "status": "pending",
+                    "resume_agent_id": resume_agent_id,
+                    "resume_context": {"_resume": True, "_new_execution_epoch": True},
+                    "provider_outages": outages,
+                    "not_before": now + min(longest_wait, 60.0 * 2 ** (outages - 1)),
+                    "updated_at": now,
+                })
+                data.pop("claim_expires_at", None)
+                pipe.multi()
+                pipe.hset(graph_key, mapping={step_id: json.dumps(data, default=str)})
+                pipe.xadd(f"ledgers:{workflow_id}", {
+                    "event": "step_postponed_provider_unavailable",
+                    "step_id": step_id,
+                    "agent_id": resume_agent_id,
+                    "claim_id": claim_id,
+                    "not_before": str(data["not_before"]),
                     "timestamp": str(now),
                 })
                 pipe.expire(f"ledgers:{workflow_id}", self._ttl_seconds)

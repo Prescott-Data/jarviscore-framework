@@ -74,6 +74,37 @@ async def test_mesh_planner_builds_capability_dag_with_complete_obligation_cover
     assert all("json" in prompt for prompt in (obligation_prompt, dag_prompt, audit_prompt))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source_context", [
+    {"open_room": True, "workspace_source": {"file_count": 6, "manifest_path": "source-manifest.json"}},
+    {"source_snapshot": {"files": ["sources/register.csv"]}},
+])
+async def test_mesh_audit_retains_the_compiler_public_source_context(source_context):
+    context = {
+        **source_context,
+        "acting_for": "requester-17",
+        "work_method": "Inspect the exact authorized snapshot.",
+        "_private_receipt": "not-for-planning",
+    }
+    llm = MockLLMClient(responses=responses())
+    planner = MeshPlanner(llm, capabilities={"research": "Research evidence"})
+
+    await planner.plan("Find evidence", context=context)
+
+    compiler = llm.calls[1]["messages"][0]["content"]
+    auditor = llm.calls[2]["messages"][0]["content"]
+    decoder = json.JSONDecoder()
+    compiler_context, _ = decoder.raw_decode(compiler.split("PUBLIC CONTEXT:\n", 1)[1])
+    audit_context, _ = decoder.raw_decode(auditor.split("PUBLIC CONTEXT:\n", 1)[1])
+    assert audit_context == compiler_context
+    assert all(audit_context[key] == value for key, value in source_context.items())
+    assert "done_for" in audit_context and "requester-17" in audit_context["done_for"]
+    assert "acting_for" not in audit_context
+    assert "work_method" not in audit_context
+    assert "_private_receipt" not in audit_context
+    assert "not-for-planning" not in auditor
+
+
 def test_mesh_planner_renders_declared_capability_artifact():
     planner = MeshPlanner(
         MockLLMClient(),
