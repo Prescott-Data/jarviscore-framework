@@ -1,6 +1,6 @@
 # RFC 0003: Record what the agent did; do not police how
 
-Status: proposed
+Status: Accepted; implemented in 2.2.0
 Scope: `jarviscore/kernel` completion checks, research phases, and every runtime
 mechanism that decides an agent's next move during a run
 
@@ -27,7 +27,7 @@ accumulated in the kernel:
 The process checks share four failures, all observed in production:
 
 1. **They do not change behaviour.** A model that believes it has the answer resubmits
-   it, reworded, until `max_identical_done_attempts` ends the step. The Evidence Engine
+   it, reworded, until `max_identical_done_attempts` ends the step. One application
    lost verifications to "Completion gate 'claim_was_investigated' unsatisfied after 10
    identical attempts", a product copy of `research_performed`.
 2. **They punish correct work.** A direct answer, an upstream result already in context,
@@ -54,7 +54,7 @@ The process checks share four failures, all observed in production:
    and says the run's tools are recorded; it no longer says the agent MUST call one.
 
 A product that needs a step to have searched declares it with `required_tool_groups`,
-or checks its own result against its own rules (as the capital-markets verifier does
+or checks its own result against its own rules (as a verification application might
 with verdict admissibility). That is a product decision made in the open, not a kernel
 default made in the dark.
 
@@ -67,7 +67,7 @@ default made in the dark.
 ## Extension: steering during the run
 
 Completion checks were not the only place the runtime decided for the agent. A trace of
-live capital-markets verification showed agents with budget left stopping after three
+a live verification workload showed agents with budget left stopping after three
 calls, because the runtime told them to. Each mechanism below was reproduced before it
 was changed.
 

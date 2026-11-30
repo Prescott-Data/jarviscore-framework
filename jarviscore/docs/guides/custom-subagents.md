@@ -40,8 +40,14 @@ def register_tool(
     func: Callable,      # Async or sync callable
     description: str,    # Shown to LLM; include param schema
     phase: str = "action",  # "action" or "thinking": informational only
+    digest=None,         # Optional: result -> one line worth keeping, or None
 )
 ```
+
+`digest` names what a successful call established in one line (an exact figure, a file
+written, a record id). The agent keeps that line in its working state for the rest of the
+step and sees it once the full result has left its view, so it does not re-read to recall
+a fact it already found. Return `None` when a result has nothing worth keeping.
 
 ---
 
@@ -294,7 +300,7 @@ execution stack.
 
 | Feature | Notes |
 |---|---|
-| OODA loop (Observe → Orient → Decide → Act) | Full loop with at least the last 10 exchanges in view (older ones leave five at a time), carried through checkpoints so a resumed step continues the same conversation. Each turn's prompt extends the previous one, so providers that cache prompt prefixes serve most of it from cache |
+| OODA loop (Observe → Orient → Decide → Act) | Full loop with the whole step in view while the model's context holds it (the oldest turns leave only past that), carried through checkpoints so a resumed step continues the same conversation. Each turn's prompt extends the previous one, so providers that cache prompt prefixes serve most of it from cache |
 | Runtime notices | The date, and the remaining tokens, wall clock and turns, are reported as facts, never stored as the agent's own thoughts. Under native tool calls the budget is stated when a run starts and again each turn once any part of it is down to a quarter, and the agent is told before exchanges leave view; text-protocol turns report the budget every turn |
 | Token budget and lease enforcement | Via `AgentCognitionManager` |
 | Failure record | Via `FailureLedger`, classifies and records failures; recent failures are shown to the agent, never used to refuse a call |

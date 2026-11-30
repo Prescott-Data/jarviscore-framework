@@ -141,6 +141,18 @@ def _is_empty(value) -> bool:
     return value is None or (isinstance(value, (str, list, tuple, dict, set)) and not value)
 
 
+# A thought is a note to self; a rejected payload copied into one re-sent tens of thousands
+# of characters every turn.
+_THOUGHT_CHARACTERS = 1500
+
+
+def _bounded_thought(thought: Any) -> str:
+    text = str(thought)
+    if len(text) <= _THOUGHT_CHARACTERS:
+        return text
+    return text[:_THOUGHT_CHARACTERS] + f"… [{len(text) - _THOUGHT_CHARACTERS} more characters]"
+
+
 class ContextManager:
     """
     Manages LLM token budgets and assembles prioritised prompt context.
@@ -461,15 +473,25 @@ class ContextManager:
         if recalled:
             add("recalled", self._build_recalled_block(recalled))
 
-        if state.belief_state:
+        # What a call established is shown here once its result has left the agent's view;
+        # a result still in the conversation is not repeated beside itself.
+        beliefs = {key: value for key, value in (state.belief_state or {}).items()
+                   if key not in in_conversation}
+        if beliefs:
             belief_block = "## BELIEF STATE\n"
-            for key, value in state.belief_state.items():
+            for key, value in beliefs.items():
                 belief_block += f"- `{key}`: {value}\n"
             add("belief_state", belief_block)
+        # A call whose digest is kept above is remembered there; it is not re-sent whole.
+        digested = frozenset(
+            key for key in (state.belief_state or {}) if str(key).startswith("tool:")
+        )
 
         thoughts_content = ""
         if state.thoughts:
-            thoughts_content = "\n".join(f"- {thought}" for thought in state.thoughts[-10:])
+            thoughts_content = "\n".join(
+                f"- {_bounded_thought(thought)}" for thought in state.thoughts[-10:]
+            )
         if state.scratchpad_notes:
             thoughts_content += f"\n{state.scratchpad_notes}"
         if thoughts_content.strip():
@@ -510,7 +532,7 @@ class ContextManager:
                     + "\n".join(receipt_lines),
                 )
             history_block, _ = self._format_tool_history(
-                shown_history, self.config.history_limit, in_conversation
+                shown_history, self.config.history_limit, in_conversation | digested
             )
             add("tool_history", history_block)
 
