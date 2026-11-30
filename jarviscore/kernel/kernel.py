@@ -1435,7 +1435,8 @@ class Kernel:
                         "tokens": total_tokens,
                         "cost_usd": total_cost,
                         "dispatches": dispatches,
-                        "typed_outcome": "CONTINUE_NEW_EXECUTION_EPOCH",
+                        "typed_outcome": getattr(budget_exc, "typed_outcome", None)
+                        or "CONTINUE_NEW_EXECUTION_EPOCH",
                         "checkpointed": False,
                         "budget_error": str(budget_exc),
                     },
@@ -1718,7 +1719,8 @@ class Kernel:
                         "tokens": total_tokens,
                         "cost_usd": total_cost,
                         "dispatches": dispatches,
-                        "typed_outcome": "CONTINUE_NEW_EXECUTION_EPOCH",
+                        "typed_outcome": meta.get("typed_outcome")
+                        or "CONTINUE_NEW_EXECUTION_EPOCH",
                         "checkpointed": meta.get("checkpointed", False),
                         **({"progress": meta["progress"]} if meta.get("progress") else {}),
                     },

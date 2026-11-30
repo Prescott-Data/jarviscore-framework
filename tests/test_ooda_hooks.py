@@ -852,8 +852,9 @@ class TestEachPromptExtendsTheLast:
     """Providers serve a prompt's repeated prefix from cache, so a turn adds to the last prompt rather than rewriting it."""
 
     _NOTE = "order A1 ships from the Leeds depot"
+    _POLL_TOKENS = 56  # a little over what one poll and its result cost in the prompt
 
-    def _run(self, polls, note_first=False, context=None):
+    def _run(self, polls, note_first=False, context=None, room=None):
         first = {"order": "A1", **({"working_notes": [self._NOTE]} if note_first else {})}
         llm = _NativeLLM(
             [_call("poll", first, call_id="call_0")]
@@ -861,6 +862,9 @@ class TestEachPromptExtendsTheLast:
         )
         agent = _PollingAgent([])
         agent.llm_client = llm
+        if room is not None:
+            # A model whose context leaves the conversation room for about ``room`` polls.
+            agent._view_budget = lambda model: room * self._POLL_TOKENS
         asyncio.run(agent.run(task="watch order A1", context=context, max_turns=polls + 2))
         return agent, llm
 
@@ -875,29 +879,51 @@ class TestEachPromptExtendsTheLast:
             assert after["tools"] == before["tools"]
             assert after["messages"][:len(before["messages"])] == before["messages"]
 
-    def test_the_conversation_slides_five_exchanges_at_a_time(self):
-        _, llm = self._run(17)
+    @staticmethod
+    def _shown(llm):
+        return [sum(m["role"] == "tool" for m in r["messages"]) for r in llm.requests]
 
-        shown = [sum(m["role"] == "tool" for m in r["messages"]) for r in llm.requests]
-        assert shown[:15] == list(range(15))
-        assert shown[15:17] == [10, 11]
+    def _first_drop(self, llm):
+        shown = self._shown(llm)
+        return next(i for i in range(1, len(shown)) if shown[i] < shown[i - 1])
+
+    def test_the_whole_step_stays_in_view_on_a_model_with_room_for_it(self):
+        _, llm = self._run(25)
+
+        assert self._shown(llm)[:25] == list(range(25))
+
+    def test_when_the_context_fills_the_older_half_leaves_and_the_view_holds_still_again(self):
+        _, llm = self._run(17, room=10)
+
+        shown = self._shown(llm)
+        drop = self._first_drop(llm)
+        assert shown[:drop] == list(range(drop)) and drop >= 9
+        # Past the model's room the oldest leave until half of it is free, once ...
+        assert shown[drop] <= shown[drop - 1] // 2 + 1
+        # ... and the following prompts extend that one again instead of sliding every turn.
+        assert shown[drop:drop + 4] == list(range(shown[drop], shown[drop] + 4))
 
     def test_a_note_returns_once_the_call_that_carried_it_leaves_view(self):
-        _, llm = self._run(16, note_first=True)
+        _, llm = self._run(13, note_first=True, room=10)
 
-        in_view = self._text(llm.requests[14])
+        drop = self._first_drop(llm)
+        in_view = self._text(llm.requests[drop - 1])
         assert in_view.count(self._NOTE) == 1
         assert "MY WORKING NOTES" not in in_view
-        after_slide = self._text(llm.requests[15])
-        assert "MY WORKING NOTES" in after_slide
-        assert after_slide.count(self._NOTE) == 1
+        after = self._text(llm.requests[drop])
+        assert "MY WORKING NOTES" in after
+        assert after.count(self._NOTE) == 1
 
     def test_the_agent_is_told_before_exchanges_leave_view(self):
-        _, llm = self._run(14)
+        _, llm = self._run(13, room=10)
 
         warning = "leave your view within a turn or two"
-        assert warning not in self._text(llm.requests[11])
-        assert warning in llm.requests[12]["messages"][-1]["content"]
+        drop = self._first_drop(llm)
+        assert warning not in self._text(llm.requests[drop - 3])
+        assert warning in llm.requests[drop - 1]["messages"][-1]["content"]
+        # On a model with room for the whole step it is never said.
+        _, roomy = self._run(13)
+        assert warning not in self._text(roomy.requests[-1])
 
     def test_the_date_and_budget_are_said_once_not_every_turn(self):
         from datetime import datetime
