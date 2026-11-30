@@ -48,7 +48,7 @@ from jarviscore.orchestration.envelopes import (
     neutral_context,
     terminal_step_status,
 )
-from jarviscore.orchestration.budget import workflow_budget_scope
+from jarviscore.orchestration.budget import is_provider_outage, workflow_budget_scope
 from jarviscore.orchestration.step_context import in_step
 from jarviscore.auth.spending import spending_scope
 from jarviscore.auth.principal import act_for
@@ -56,6 +56,14 @@ from jarviscore.kernel.state import ToolReceiptError, hydrate_receipt_evidence
 
 logger = logging.getLogger(__name__)
 
+
+
+def provider_unavailable(result: Any) -> bool:
+    """Whether a step stopped because every model provider was away (see ProviderUnavailable)."""
+    if not isinstance(result, dict):
+        return False
+    meta = result.get("yield_metadata") or {}
+    return "PROVIDER_UNAVAILABLE" in (result.get("typed_outcome"), meta.get("typed_outcome"))
 
 class MeshMode:  # noqa: N801 (kept as deprecated shim — do not use in new code)
     """
@@ -1245,6 +1253,9 @@ class Mesh:
                 for workflow_id in self._redis_store.get_pending_workflow_goals():
                     if self._redis_store.get_workflow_definition(workflow_id) is not None:
                         continue
+                    waiting = self._redis_store.get_workflow_planning_status(workflow_id) or {}
+                    if float(waiting.get("not_before") or 0) > time.time():
+                        continue  # Waiting out a model provider outage.
                     if not self._redis_store.claim_workflow_planning(
                         workflow_id, self._node_id, lease_seconds
                     ):
@@ -1293,12 +1304,26 @@ class Mesh:
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
-                        self._redis_store.save_workflow_planning_status(
-                            workflow_id,
-                            "failed",
-                            planner_id=self._node_id,
-                            error=f"{type(exc).__name__}: {exc}",
-                        )
+                        if is_provider_outage(exc):
+                            # Nothing is wrong with the goal: plan it when the provider is back.
+                            prior = self._redis_store.get_workflow_planning_status(
+                                workflow_id) or {}
+                            outages = int(prior.get("provider_outages") or 0) + 1
+                            self._redis_store.save_workflow_planning_status(
+                                workflow_id,
+                                "waiting_for_provider",
+                                planner_id=self._node_id,
+                                error=f"{type(exc).__name__}: {exc}",
+                                not_before=time.time() + min(900.0, 60.0 * 2 ** (outages - 1)),
+                                provider_outages=outages,
+                            )
+                        else:
+                            self._redis_store.save_workflow_planning_status(
+                                workflow_id,
+                                "failed",
+                                planner_id=self._node_id,
+                                error=f"{type(exc).__name__}: {exc}",
+                            )
                     finally:
                         self._redis_store.release_workflow_planning(
                             workflow_id, self._node_id
@@ -2576,13 +2601,23 @@ class Mesh:
                             and len(step_def.get("depends_on", [])) == 1
                             and len(direct_dependency_results) == 1
                         ):
-                            artifact = copy.deepcopy(
-                                next(iter(direct_dependency_results.values()))
+                            dependency_id, artifact = next(iter(direct_dependency_results.items()))
+                            saved = (
+                                self._redis_store.get_step_output(workflow_id, dependency_id) or {}
                             )
-                            return attach_result_summary({
-                                "status": "success",
-                                "output": artifact,
-                            })
+                            producer = saved.get("output")
+                            reply = (
+                                producer.get("result_summary")
+                                if isinstance(producer, dict)
+                                else None
+                            )
+                            return attach_result_summary(
+                                {
+                                    "status": "success",
+                                    "output": copy.deepcopy(artifact),
+                                    "result_summary": reply,
+                                }
+                            )
                         async with self._bound_step_workspace(agent, task) as binding:
                             bound_result = await agent.execute_task(task)
                             if isinstance(bound_result, dict):
@@ -2725,6 +2760,17 @@ class Mesh:
                 await asyncio.gather(work, return_exceptions=True)
 
         s = result.get("status", "?") if isinstance(result, dict) else "done"
+        if s == "epoch_exhausted" and provider_unavailable(result):
+            # The model provider was away: resume from the checkpoint after a wait that
+            # grows per outage, without spending the step's epoch limit.
+            if self._redis_store.postpone_claimed_step(
+                workflow_id, step_id, claim_id, resume_agent_id=agent.agent_id,
+            ):
+                self._logger.warning(
+                    "[DistributedWorker] '%s' in '%s' waits for the model provider",
+                    step_id, workflow_id,
+                )
+            return
         if s == "epoch_exhausted":
             step_state = self._redis_store.get_step_definition(workflow_id, step_id) or {}
             execution_epochs = int(step_state.get("execution_epochs") or 1)
@@ -3061,11 +3107,24 @@ class Mesh:
         this work's result anyway, so continuing only spends tokens and tool calls.
         """
         interval = max(0.1, lease_seconds / 3)
+        renewed = time.monotonic()
         while True:
             await asyncio.sleep(interval)
-            if not self._redis_store.renew_step_claim(
-                workflow_id, step_id, claim_id, lease_seconds
-            ):
+            try:
+                held = self._redis_store.renew_step_claim(
+                    workflow_id, step_id, claim_id, lease_seconds
+                )
+            except Exception as exc:
+                # The store did not answer, so the claim may still be ours: try again next
+                # beat, and give the work up only once the lease has run out unrenewed.
+                held = time.monotonic() - renewed < lease_seconds
+                self._logger.warning(
+                    "Claim renewal for %s/%s failed: %s", workflow_id, step_id, exc
+                )
+            else:
+                if held:
+                    renewed = time.monotonic()
+            if not held:
                 if lease_lost is not None:
                     lease_lost.set()
                 if work is not None and not work.done():

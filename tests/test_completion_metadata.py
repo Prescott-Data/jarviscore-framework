@@ -163,6 +163,29 @@ async def test_genai_preserves_native_finish_reason_and_usage(provider, reason):
     json.dumps(result)
 
 
+class StrFinishReason(str, Enum):
+    """google-genai's enums are str-enums (CaseInSensitiveEnum(str, Enum))."""
+    STOP = "STOP"
+    MAX_TOKENS = "MAX_TOKENS"
+
+
+@pytest.mark.parametrize("provider", ["gemini", "vertex_ai"])
+@pytest.mark.parametrize("reason", list(StrFinishReason))
+async def test_genai_str_enum_finish_reason_is_its_plain_value(provider, reason):
+    llm = client(provider)
+    response = NS(text="answer",
+                  candidates=[NS(finish_reason=reason, content=None, safety_ratings=[])],
+                  usage_metadata=NS(prompt_token_count=10, candidates_token_count=5,
+                                    total_token_count=15))
+    sdk = NS(aio=NS(models=NS(generate_content=AsyncMock(return_value=response))))
+    setattr(llm, f"{provider}_client", sdk)
+    setattr(llm, f"{provider}_model", "offline-model")
+    result = await llm.generate("answer")
+    assert type(result["finish_reason"]) is str and result["finish_reason"] == reason.value
+    assert result["provider_metadata"]["finish_reason"] == reason.value
+    json.dumps(result)
+
+
 async def test_genai_blocked_prompt_has_no_candidates():
     llm = client("gemini")
     response = NS(text=None, candidates=[], usage_metadata=None,

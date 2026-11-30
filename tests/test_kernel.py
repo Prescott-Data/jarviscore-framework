@@ -1232,6 +1232,27 @@ class TestTaskClassification:
         assert decision.metadata["routing_error"]
 
     @pytest.mark.asyncio
+    async def test_a_roles_reasoning_level_goes_with_every_call_it_makes(self, mock_llm, mock_sandbox):
+        """A role reasons as long as its profile says, like the model tier it is given: a
+        drafting role briefly, a planning role at length, on the same model."""
+        kernel = Kernel(
+            llm_client=mock_llm,
+            sandbox=mock_sandbox,
+            config={"kernel_role_profiles": {"communicator": {"reasoning": "low"}}},
+        )
+        mock_llm.responses = [_llm_response('THOUGHT: Done\nDONE: Drafted\nRESULT: {"ok": true}')]
+        output = await kernel.execute(task="Draft a short note", agent_default_role="communicator",
+                                      max_dispatches=1)
+        assert output.status == "success"
+        assert mock_llm.calls and all(call.get("reasoning") == "low" for call in mock_llm.calls)
+
+    async def test_a_role_without_a_reasoning_level_sends_none(self, mock_llm, mock_sandbox):
+        kernel = Kernel(llm_client=mock_llm, sandbox=mock_sandbox, config={})
+        mock_llm.responses = [_llm_response('THOUGHT: Done\nDONE: Drafted\nRESULT: {"ok": true}')]
+        await kernel.execute(task="Draft a short note", agent_default_role="communicator",
+                             max_dispatches=1)
+        assert mock_llm.calls and all("reasoning" not in call for call in mock_llm.calls)
+
     async def test_custom_explicit_role_uses_registered_lease_profile(self, mock_llm, mock_sandbox):
         from jarviscore.kernel.defaults.communicator import CommunicatorSubAgent
 
@@ -2164,3 +2185,81 @@ class TestTheRouterMayAnswer:
 
         assert output.status == "failure"
         assert output.metadata["routing_error"]
+
+
+def test_a_declared_deliverable_is_described_as_the_answer_not_as_extra_data():
+    """A step declaring a deliverable was told its result was 'never a copy of the answer;
+    leave it out', so the model put the answer in summary, the schema check rejected the
+    empty result, and the same submission repeated until the step failed."""
+    from pydantic import BaseModel
+
+    from jarviscore.kernel.subagent import BaseSubAgent
+
+    class CitedAnswer(BaseModel):
+        """An answer with its citations."""
+        status: str
+        answer: str
+
+    declared = BaseSubAgent._done_function({"output_schema": CitedAnswer})["function"]
+    result = declared["parameters"]["properties"]["result"]
+    summary = declared["parameters"]["properties"]["summary"]
+    assert "never a copy of the answer" not in result["description"]
+    assert "leave it out" not in result["description"]
+    assert "CitedAnswer" in result["description"] and "answer" in result["description"]
+    assert result["description"].endswith("An answer with its citations.")  # its own words kept
+    assert "CitedAnswer" in summary["description"]
+    # Without a declared deliverable, the answer is the summary, as before.
+    plain = BaseSubAgent._done_function({})["function"]["parameters"]["properties"]
+    assert "never a copy of the answer" in plain["result"]["description"]
+
+
+class TestProviderOutage:
+    """A provider that is away is a resumable interruption, typed so the mesh can wait."""
+
+    @pytest.mark.asyncio
+    async def test_router_outage_requests_a_resume_typed_as_provider_unavailable(
+        self, mock_llm, mock_sandbox
+    ):
+        from jarviscore.orchestration.budget import ProviderUnavailable
+
+        decision_client = SimpleNamespace(
+            evaluate=AsyncMock(side_effect=ProviderUnavailable("All LLM providers failed"))
+        )
+        kernel = Kernel(llm_client=mock_llm, sandbox=mock_sandbox,
+                        decision_client=decision_client,
+                        config={"kernel_router_provider": "typesafe"})
+        output = await kernel.execute(task="Route this task", max_dispatches=1)
+        assert output.status == "epoch_exhausted"
+        assert output.metadata["typed_outcome"] == "PROVIDER_UNAVAILABLE"
+
+    @pytest.mark.asyncio
+    async def test_a_subagent_model_call_outage_checkpoints_and_is_typed_for_the_mesh(
+        self, mock_sandbox
+    ):
+        from jarviscore.orchestration.budget import ProviderUnavailable
+
+        class Away:
+            calls = 0
+
+            async def generate(self, *args, **kwargs):
+                Away.calls += 1
+                raise ProviderUnavailable("All LLM providers failed")
+
+        kernel = Kernel(llm_client=Away(), sandbox=mock_sandbox,
+                        config={"kernel_max_turns": 10})
+        output = await kernel.execute(task="Find evidence", agent_default_role="researcher",
+                                      max_dispatches=1)
+        assert output.status == "epoch_exhausted"
+        assert output.metadata["typed_outcome"] == "PROVIDER_UNAVAILABLE"
+        assert Away.calls == 1  # Not retried in place: the mesh waits instead.
+
+
+def test_the_mesh_recognises_a_step_stopped_by_a_provider_outage():
+    from jarviscore.core.mesh import provider_unavailable
+
+    assert provider_unavailable({"status": "epoch_exhausted", "typed_outcome": "PROVIDER_UNAVAILABLE"})
+    assert provider_unavailable({"status": "epoch_exhausted",
+                                 "yield_metadata": {"typed_outcome": "PROVIDER_UNAVAILABLE"}})
+    assert not provider_unavailable({"status": "epoch_exhausted",
+                                     "typed_outcome": "CONTINUE_NEW_EXECUTION_EPOCH"})
+    assert not provider_unavailable(None)
