@@ -283,6 +283,34 @@ class TestCircuitBreaker:
         assert breaker.allows()
         assert breaker.state == "probing"
 
+    def test_only_one_call_is_let_through_while_the_probe_is_out(self):
+        """Every caller that asked after the cooldown was let through, so a service just
+        coming back met the whole backlog at once instead of one call."""
+        breaker = CircuitBreaker(threshold=1, cooldown=30)
+        breaker.record_failure()
+        breaker._opened_at -= 60
+        assert breaker.allows()
+        assert not breaker.allows() and not breaker.allows()
+        breaker.record_success()
+        assert breaker.allows()
+
+    def test_a_failed_probe_waits_a_whole_cooldown_again(self):
+        breaker = CircuitBreaker(threshold=1, cooldown=30)
+        breaker.record_failure()
+        breaker._opened_at -= 60
+        assert breaker.allows()
+        breaker.record_failure()
+        assert breaker.state == "open" and not breaker.allows()
+
+    def test_a_probe_that_never_reports_back_does_not_shut_it_for_good(self):
+        breaker = CircuitBreaker(threshold=1, cooldown=30)
+        breaker.record_failure()
+        breaker._opened_at -= 60
+        assert breaker.allows()          # the probe is let through and its caller is cancelled
+        assert not breaker.allows()      # others wait for it
+        breaker._probe_at -= 60
+        assert breaker.allows()          # until it has been gone a whole cooldown
+
     def test_a_success_closes_it_again(self):
         breaker = CircuitBreaker(threshold=1, cooldown=0)
         breaker.record_failure()
