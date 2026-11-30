@@ -578,53 +578,44 @@ class TestTheBreakerHoldsInEveryWayAthenaCanFail:
             await client.close()
 
     @pytest.mark.asyncio
-    async def test_a_caller_that_gives_up_waiting_opens_it_too(self, monkeypatch):
-        """A caller may wait less than the client's own limit."""
-        import asyncio
-
-        monkeypatch.setattr(athena_client, "_GAVE_UP_AFTER", 0.05)
-        async with _Server() as server:
-            server.mode = "hang"
-            client, http, breaker = await self.client(server, timeout=5.0)
-            with pytest.raises(asyncio.TimeoutError):
-                await asyncio.wait_for(http.get("/api/v1/health"), 0.2)
-            assert breaker.state == "open"
-            await client.close()
-
-    @pytest.mark.asyncio
-    async def test_a_call_cancelled_before_it_was_waited_for_says_nothing_about_athena(self):
-        """A task cancelled for its own reasons (shutdown, a sibling that failed) while a
-        call is in flight has not found Athena slow."""
+    async def test_a_cancelled_call_says_nothing_about_athena_however_long_it_waited(self):
+        """A caller's own time limit, a shutdown or a sibling that failed: none of them
+        found Athena down, and none may shut it off for the whole process."""
         import asyncio
 
         async with _Server() as server:
             server.mode = "hang"
             client, http, breaker = await self.client(server, timeout=5.0)
             for _ in range(5):
-                call_ = asyncio.ensure_future(http.get("/api/v1/health"))
-                await asyncio.sleep(0.05)
-                call_.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await call_
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(http.get("/api/v1/health"), 0.1)
+            call_ = asyncio.ensure_future(http.get("/api/v1/health"))
+            await asyncio.sleep(0.01)
+            call_.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await call_
             assert breaker.state == "closed"
             await client.close()
 
     @pytest.mark.asyncio
-    async def test_a_gateway_saying_athena_is_unavailable_counts_and_so_does_a_late_answer(self):
+    async def test_a_gateway_saying_athena_is_unavailable_counts(self):
         async with _Server() as server:
             client, http, breaker = await self.client(server)
             server.mode = "502"
             for _ in range(3):
                 assert (await http.get("/api/v1/health")).status_code == 502
             assert breaker.state == "open"
-
-            athena_client._BREAKERS.clear()
             await client.close()
+
+    @pytest.mark.asyncio
+    async def test_a_slow_answer_is_an_answer(self):
+        """A large search that takes most of the limit is Athena working, not failing."""
+        async with _Server() as server:
             client, http, breaker = await self.client(server)
-            server.mode, server.delay = "ok", 0.27  # answers, later than 0.8 of the limit
+            server.delay = 0.27  # most of the 0.3 s limit
             for _ in range(3):
                 assert (await http.get("/api/v1/health")).status_code == 200
-            assert breaker.state == "open"
+            assert breaker.state == "closed"
             await client.close()
 
     @pytest.mark.asyncio
