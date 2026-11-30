@@ -341,6 +341,8 @@ AutoAgent runs code in a child process with a scrubbed environment: no parent se
 | Linux | `bwrap` (bubblewrap) | Install `bubblewrap`; the kernel must allow unprivileged user namespaces |
 | Linux container | `bwrap` | Docker's default seccomp profile blocks user namespaces and Docker masks `/proc`; run with `--security-opt seccomp=unconfined --security-opt systempaths=unconfined` (or an equivalent seccomp profile that permits `unshare`/`clone` with namespace flags) |
 
+The coder's workspace commands (its bash tool) run under the same confinement, by default: before, they were refused unless `ALLOW_UNSAFE_LOCAL_EXECUTION` was set. A worker process sends its commands to the parent, which runs them confined. Where no confinement is available they are still refused.
+
 JarvisCore proves confinement once per process by starting a confined child, so an installed but blocked `bwrap` is reported as unavailable rather than failing every run. The reason is logged at startup as `Process confinement unavailable: ...`.
 
 ```bash

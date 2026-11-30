@@ -225,17 +225,19 @@ class TestEpistemicDecisionPrompt:
 # ──────────────────────────────────────────────────────────────────────
 
 class TestConversationHistoryWindow:
-    """Verify conversation history window is 10 turns."""
+    """The loop threads what is in view, and what is in view is not counted in turns."""
 
-    def test_history_window_is_10(self):
-        """run() threads history through _thread_history, which keeps 10 turns."""
+    def test_the_loop_shows_the_view_the_models_context_allows(self):
         import inspect
-        from jarviscore.kernel.subagent import _thread_history
-        assert "_thread_history(messages, conversation_history)" in inspect.getsource(BaseSubAgent._run_turns)
+        from jarviscore.kernel.subagent import _thread_history, _view
+        source = inspect.getsource(BaseSubAgent._run_turns)
+        assert "self._visible(conversation_history)" in source
+        assert "_thread_history(messages, visible)" in source
+        history = [{"assistant": str(i), "observation": str(i)} for i in range(150)]
+        _, visible = _view(history, budget=10_000)
         messages = []
-        _thread_history(messages, [{"assistant": str(i), "observation": str(i)} for i in range(15)])
-        assert len(messages) == 20
-        assert messages[0]["content"] == "5"
+        _thread_history(messages, visible)
+        assert len(messages) == 300 and messages[0]["content"] == "0"
 
 
 # ──────────────────────────────────────────────────────────────────────

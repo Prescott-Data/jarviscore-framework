@@ -684,6 +684,7 @@ class AutoAgent(Profile):
                             "error": str(budget_exc), "result_summary": str(budget_exc),
                             "tokens": {"input": 0, "output": 0, "total": 0}, "cost_usd": 0.0,
                             "repairs": 0, "agent_id": self.agent_id, "role": self.role}
+                typed = getattr(budget_exc, "typed_outcome", None) or "CONTINUE_NEW_EXECUTION_EPOCH"
                 return {
                     "status": "epoch_exhausted",
                     "output": None,
@@ -694,8 +695,9 @@ class AutoAgent(Profile):
                     "repairs": 0,
                     "agent_id": self.agent_id,
                     "role": self.role,
+                    "typed_outcome": typed,
                     "yield_metadata": {
-                        "typed_outcome": "CONTINUE_NEW_EXECUTION_EPOCH",
+                        "typed_outcome": typed,
                         "checkpointed": False,
                     },
                 }

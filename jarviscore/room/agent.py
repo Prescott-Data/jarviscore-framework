@@ -467,12 +467,18 @@ class RoomKernel(Kernel):
             agent_id=agent_id, llm_client=self.llm_client, room_agent=self._room_agent,
             redis_store=self.redis_store, blob_storage=self.blob_storage)
         self._attach_mesh_tools(subagent)
+        return subagent
+
+    def _attach_mesh_tools(self, subagent) -> None:
+        super()._attach_mesh_tools(subagent)
         # The room's work goes through ask_agents, so it is done for the person who asked, in
         # its thread, with its proposals and approvals there. Asking a peer directly would do
-        # it out of the room's sight, and hold the turn until the peer answered.
-        for name in getattr(self.peer_tool, "tool_names", ()):
-            subagent._tools.pop(name, None)
-        return subagent
+        # it out of the room's sight, and hold the turn until the peer answered. The Mesh
+        # attaches its tools again whenever its members change, so they are taken off here,
+        # every time, not only when the sub-agent is made.
+        if isinstance(subagent, RoomSubAgent):
+            for name in getattr(self.peer_tool, "tool_names", ()):
+                subagent._tools.pop(name, None)
 
 
 # A runtime receipt id ("tool:<workflow>:<step>:<n>"), possibly announced as one.

@@ -1,6 +1,7 @@
 # RFC 0002: Elastic execution: worker pools, a provider governor, tiered models
 
-- Status: Draft
+- Status: Accepted, partly implemented. Worker pools and the provider governor shipped in
+  2.2.0; tiered turns (§10 step 3) were not built.
 - Target: JarvisCore 2.2
 - Builds on: 2.1.0 (`da04a9d`)
 
@@ -10,8 +11,8 @@ A mesh runs the agents it was given at startup, and nothing more. Large workload
 queue behind them. Every LLM call goes to one deployment, and the only protection
 against provider limits is backing off after a 429.
 
-Measured on a real workload: the Evidence Engine verified 196 claims of one M&A
-matter with JarvisCore 2.1.0.
+Measured on a real workload: an application verified 196 claims of one document set
+with JarvisCore 2.1.0.
 
 | Measure | Value |
 |---|---|
@@ -298,8 +299,8 @@ Each PR stands alone and is useful by itself.
    resume by pool id, wake signals.
 3. **Tiered turns.** `models=` profile field, turn-kind routing, escalation on gate
    rejection.
-4. **Adoption.** The Evidence Engine declares a verifier pool and a tiered profile,
-   and the §8 benchmark runs and is published.
+4. **Adoption.** An application declares a verifier pool and a tiered profile, and the
+   §8 benchmark runs and is published.
 
 ## 11. Open questions
 
