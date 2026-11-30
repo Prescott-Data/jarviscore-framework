@@ -1117,6 +1117,35 @@ class TestAtomicStepClaiming:
             resume_agent_id="agent-a",
         )
 
+    def test_a_provider_outage_requeues_the_step_after_a_wait_without_spending_an_epoch(
+        self, store, monkeypatch,
+    ):
+        """A model provider that is down says nothing about the step: it resumes from its
+        checkpoint once the wait ends, and the epoch limit is not spent on the outage."""
+        now = [1000.0]
+        monkeypatch.setattr("jarviscore.storage.redis_store.time.time", lambda: now[0])
+        store.init_workflow_graph(
+            "wf-outage",
+            [{"id": "step-1", "capability": "analysis", "task": "work", "depends_on": []}],
+        )
+        for outages, wait in ((1, 60), (2, 120)):
+            claim_id = f"agent-a:attempt-{outages}"
+            assert store.claim_step("wf-outage", "step-1", claim_id, lease_seconds=30)
+            assert store.postpone_claimed_step(
+                "wf-outage", "step-1", claim_id, resume_agent_id="agent-a",
+            )
+            step = store.get_step_definition("wf-outage", "step-1")
+            assert step["status"] == "pending" and step["provider_outages"] == outages
+            assert step["not_before"] == now[0] + wait
+            assert step["resume_context"] == {"_resume": True, "_new_execution_epoch": True}
+            assert int(step.get("execution_epochs") or 1) == 1
+            assert not store.claim_step("wf-outage", "step-1", "agent-b:early", lease_seconds=30)
+            now[0] += wait
+        assert store.claim_step("wf-outage", "step-1", "agent-a:back", lease_seconds=30)
+        assert not store.postpone_claimed_step(
+            "wf-outage", "step-1", "agent-a:attempt-2", resume_agent_id="agent-a",
+        )
+
     def test_resuming_a_waiting_step_renews_its_execution_epoch(self, store):
         store.init_workflow_graph(
             "wf-human-resume",

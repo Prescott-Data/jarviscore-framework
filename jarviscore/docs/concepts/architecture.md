@@ -289,7 +289,7 @@ flowchart LR
 
 | Phase | What happens |
 |---|---|
-| Observe | The Kernel recalls what earlier sessions recorded about the task (`UnifiedMemory.recall()`). Each turn the agent sees the mission and at least its last ten exchanges, with its working notes and the receipts of calls that have left view; a continued step restores these from its checkpoint. |
+| Observe | The Kernel recalls what earlier sessions recorded about the task (`UnifiedMemory.recall()`). Each turn the agent sees the mission and everything it has done in the step (while the model's context holds it), with its working notes and the receipts of calls that have left view; a continued step restores these from its checkpoint. |
 | Orient | The Kernel formats all context into a system prompt and calls the LLM to produce a next-action decision. |
 | Decide | The LLM response is parsed into a structured action: a tool call, a sub-agent invocation, a HITL escalation, or a completion signal. |
 | Act | The framework executes the chosen action and writes the outcome back to memory via `UnifiedMemory.log_turn()`. |
