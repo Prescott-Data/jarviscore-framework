@@ -1,4 +1,3 @@
-import json
 import re
 
 ATOM_POLICY = {
@@ -18,10 +17,6 @@ _FIELDS = (
     "organizer(email,displayName,self),"
     "attendees(email,displayName,responseStatus,self,optional,organizer,comment))"
 )
-# The answer is sized to be read whole by a model. A crowded week is told in less detail
-# before it is told in part: (description characters, guests listed) per event.
-_ROOM = 9000
-_DETAIL = ((400, 20), (120, 8), (0, 3), (0, 0))
 
 
 def _reason(resp: dict) -> str:
@@ -32,7 +27,7 @@ def _reason(resp: dict) -> str:
     return f"{resp.get('status_code')} {said or str(resp.get('body') or '')[:300]}".strip()
 
 
-def _event(e: dict, words: int = 400, listed: int = 20) -> dict:
+def _event(e: dict) -> dict:
     start, end = e.get("start") or {}, e.get("end") or {}
     guests = e.get("attendees") or []
     mine = next((g for g in guests if g.get("self")), None)
@@ -61,10 +56,10 @@ def _event(e: dict, words: int = 400, listed: int = 20) -> dict:
                 "name": g.get("displayName"),
                 "response": g.get("responseStatus"),
                 **({"optional": True} if g.get("optional") else {}),
-                **({"comment": g["comment"][:200]} if g.get("comment") else {}),
+                **({"comment": g["comment"]} if g.get("comment") else {}),
             }
             for g in guests if not g.get("self")
-        ][:listed],
+        ],
         "meet_link": meet,
         "html_link": e.get("htmlLink"),
     }
@@ -72,9 +67,8 @@ def _event(e: dict, words: int = 400, listed: int = 20) -> dict:
         out["series_id"] = e["recurringEventId"]
     if e.get("location"):
         out["location"] = e["location"]
-    if e.get("description") and words:
-        text = e["description"]
-        out["description"] = text[:words] + ("…" if len(text) > words else "")
+    if e.get("description"):
+        out["description"] = e["description"]
     return {k: v for k, v in out.items() if v is not None}
 
 
@@ -99,12 +93,10 @@ async def google_calendar_list_events(
     the `series_id` they share. Each event has: id, summary, start, end (a date alone when
     `all_day`), status, event_type (default, outOfOffice, focusTime, workingLocation,
     birthday), organizer, organized_by_me, my_response (accepted, declined, tentative,
-    needsAction, or organizer), guests with each one's response, guest_count, meet_link
-    (the video link, when the event has one), location, description (its first 400
-    characters), html_link. A field an event does not have is left out. A period with
-    many crowded events is told with shorter descriptions and fewer guests listed
-    (`guest_count` is always whole); when even that is too much, the first events come
-    back with `continue_from`, the time to pass as `time_min` for the rest.
+    needsAction, or organizer), every guest with their response and any note, guest_count,
+    meet_link (the video link, when the event has one), location, description (whole),
+    html_link. A field an event does not have is left out. Each event is given whole; for
+    fewer at a time, lower `max_results` and page.
     https://developers.google.com/workspace/calendar/api/v3/reference/events/list
     """
     time_min, time_max = str(time_min or "").strip(), str(time_max or "").strip()
@@ -133,21 +125,12 @@ async def google_calendar_list_events(
         return {"success": False, "data": None,
                 "error": f"the calendar could not be read: {_reason(resp)}"}
     data = resp["json"] or {}
-    items = [e for e in data.get("items") or [] if e.get("status") != "cancelled"]
-    for words, listed in _DETAIL:
-        events = [_event(e, words, listed) for e in items]
-        if len(json.dumps(events)) <= _ROOM:
-            break
-    out = {"calendar_id": calendar, "calendar_time_zone": data.get("timeZone")}
-    kept = list(events)
-    while len(kept) > 1 and len(json.dumps(kept)) > _ROOM:
-        kept.pop()
-    if len(kept) < len(events):
-        out["continue_from"] = events[len(kept)]["start"]
-        out["note"] = (f"{len(events) - len(kept)} more event(s) were read and did not fit: "
-                       "call again with time_min set to continue_from.")
-    out = {"events": kept, "count": len(kept), **out}
-    if data.get("nextPageToken") and "continue_from" not in out:
+    events = [_event(e) for e in data.get("items") or [] if e.get("status") != "cancelled"]
+    out = {"events": events, "count": len(events), "calendar_id": calendar,
+           "calendar_time_zone": data.get("timeZone")}
+    if data.get("nextPageToken"):
+        # Google does not say how many events a period holds in all; it says whether
+        # there are more.
         out["next_page_token"] = data["nextPageToken"]
         out["note"] = "There are more events in this period: call again with page_token."
     return {"success": True, "data": out, "error": None}

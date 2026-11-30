@@ -5,10 +5,11 @@ ATOM_POLICY = {
     "approval": "required",
     "idempotency_fields": [
         "event_id", "title", "response", "comment", "propose_start", "propose_end",
-        "whole_series", "calendar_id",
+        "whole_series", "calendar_id", "notify_organizer",
     ],
     "consequence": (
-        "Answers one calendar invitation in the person's name; the organiser is told."
+        "Answers one calendar invitation in the person's name; the organiser is told "
+        "unless notify_organizer is false."
     ),
 }
 
@@ -50,6 +51,10 @@ def _consequence(params: dict) -> str:
     which = ", every occurrence" if params.get("whole_series") is True else ""
     note = _note(params)
     said = f' The organiser reads this note: "{note}"' if note else " No note is sent."
+    if params.get("notify_organizer") is False:
+        return (f'{verb} the invitation "{params.get("title") or "?"}"{which} in the '
+                "person's name; the organiser is not emailed, and sees the answer on the "
+                "event.")
     return (f'{verb} the invitation "{params.get("title") or "?"}"{which} in the '
             f"person's name; the organiser is emailed the answer.{said}")
 
@@ -63,6 +68,7 @@ async def google_calendar_respond_to_event(
     propose_end: str = "",
     whole_series: bool = False,
     calendar_id: str = "primary",
+    notify_organizer: bool = True,
 ) -> dict:
     """Answer an invitation the person received: accept, decline or maybe, with an
     optional note, and optionally another time proposed.
@@ -76,7 +82,8 @@ async def google_calendar_respond_to_event(
     usually "declined" or "tentative". `whole_series` true answers every occurrence of a
     repeating event.
 
-    The organiser is emailed the answer. Returns `response` as Google now holds it,
+    The organiser is emailed the answer unless `notify_organizer` is false (the answer
+    and any note are still on the event). Returns `response` as Google now holds it,
     `comment` as sent, the event's summary, start, organizer and html_link. An event the
     person organises has no invitation to answer: change it with
     google_calendar_update_event or cancel it with google_calendar_delete_event.
@@ -132,7 +139,7 @@ async def google_calendar_respond_to_event(
         "PATCH",
         f"{_API}/{calendar}/events/{target}",
         headers={"Content-Type": "application/json"},
-        params={"sendUpdates": "all"},
+        params={"sendUpdates": "none" if notify_organizer is False else "all"},
         json={"attendees": guests},
     )
     if not done["ok"]:
@@ -154,6 +161,7 @@ async def google_calendar_respond_to_event(
             "organizer": (now.get("organizer") or {}).get("email"),
             "response": held.get("responseStatus"),
             "comment": held.get("comment") or "",
+            "organizer_emailed": notify_organizer is not False,
             "whole_series": target != event_id,
             "html_link": now.get("htmlLink"),
         },

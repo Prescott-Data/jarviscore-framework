@@ -661,13 +661,16 @@ CALENDAR_DELETE_ATOM = (
 class TestCalendarGuestsAreEmailed:
     """Google's Calendar API emails guests only when the request says sendUpdates=all; the
     default is silence, so an invite created through the atom reached guests' calendars
-    without the invitation email. Both writes now ask for the email."""
+    without the invitation email. Both writes ask for the email unless the caller says not to
+    (notify_guests), and the choice is part of what makes two calls the same call."""
 
-    async def _run(self, path, name, params):
+    async def _run(self, path, name, params, answer=None):
         calls = []
 
         async def nexus_call(method, url, **kwargs):
             calls.append((method, url, kwargs))
+            if answer is not None:
+                return await answer(method, url, **kwargs)
             return {"ok": True, "status_code": 200 if method == "POST" else 204,
                     "json": {"id": "ev1", "htmlLink": "https://calendar/ev1"}, "body": "", "headers": {}}
 
@@ -721,4 +724,35 @@ class TestCalendarGuestsAreEmailed:
         method, url, kwargs = calls[-1]
         assert method == "DELETE" and url.endswith("/events/ev1")
         assert kwargs["params"] == {"sendUpdates": "all"}
+
+    async def test_the_caller_can_choose_no_email(self):
+        _, calls = await self._run(
+            CALENDAR_CREATE_ATOM, "google_calendar_create_event",
+            {"summary": "Call", "start_datetime": "2026-11-17T19:00:00+03:00",
+             "end_datetime": "2026-11-17T20:00:00+03:00", "attendees": ["guest@example.com"],
+             "notify_guests": False},
+        )
+        assert calls[0][2]["params"] == {"sendUpdates": "none"}
+
+        async def read_then_delete(method, url, **kwargs):
+            if method == "GET":
+                return {"ok": True, "status_code": 200, "body": "", "headers": {}, "json": {
+                    "id": "ev1", "summary": "Call", "organizer": {"self": True},
+                    "attendees": [{"email": "guest@example.com"}]}}
+            return {"ok": True, "status_code": 204, "json": None, "body": "", "headers": {}}
+
+        result, calls = await self._run(
+            CALENDAR_DELETE_ATOM, "google_calendar_delete_event",
+            {"event_id": "ev1", "title": "Call", "notify_guests": False},
+            answer=read_then_delete,
+        )
+        assert calls[-1][0] == "DELETE" and calls[-1][2]["params"] == {"sendUpdates": "none"}
+        assert result["data"]["guests_emailed"] is False
+
+    def test_whether_guests_are_emailed_is_part_of_the_call_s_identity(self):
+        for path, name in ((CALENDAR_CREATE_ATOM, "google_calendar_create_event"),
+                           (CALENDAR_DELETE_ATOM, "google_calendar_delete_event")):
+            atom = read_contract(open(path, encoding="utf-8").read(),
+                                 system="google_calendar", expected_name=name).atom
+            assert "notify_guests" in atom.policy.idempotency_fields
 

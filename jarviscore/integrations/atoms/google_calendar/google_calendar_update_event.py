@@ -8,10 +8,11 @@ ATOM_POLICY = {
     "idempotency_fields": [
         "event_id", "title", "calendar_id", "new_title", "start", "end", "description",
         "location", "add_guests", "remove_guests", "video_call", "whole_series",
+        "notify_guests",
     ],
     "consequence": (
         "Changes one calendar event as listed. If the event has guests, each is emailed "
-        "the change."
+        "the change unless notify_guests is false."
     ),
 }
 
@@ -63,8 +64,11 @@ def _consequence(params: dict) -> str:
         said.append("adds a Google Meet link")
     which = "every occurrence of" if params.get("whole_series") is True else "the event"
     what = "; ".join(said) or "changes nothing"
-    return (f'Changes {which} "{params.get("title") or "?"}": {what}. Guests of the event, '
-            "and anyone invited or removed, are emailed the change.")
+    if params.get("notify_guests") is False:
+        told = "Nobody is emailed the change"
+    else:
+        told = "Guests of the event, and anyone invited or removed, are emailed the change"
+    return f'Changes {which} "{params.get("title") or "?"}": {what}. {told}.'
 
 
 async def google_calendar_update_event(
@@ -80,6 +84,7 @@ async def google_calendar_update_event(
     video_call: bool = False,
     whole_series: bool = False,
     calendar_id: str = "primary",
+    notify_guests: bool = True,
 ) -> dict:
     """Change one existing calendar event: move it, rename it, change its place or
     description, invite or remove guests, add a Google Meet link. Only what you pass
@@ -95,7 +100,7 @@ async def google_calendar_update_event(
     `whole_series` true changes every occurrence of a repeating event (not its time: move
     one occurrence at a time).
 
-    Guests are emailed the change. Returns the event as it is afterwards: summary, start,
+    Guests are emailed the change unless `notify_guests` is false. Returns the event as it is afterwards: summary, start,
     end, guests with their responses, meet_link, html_link, and `changed`, the fields
     that were sent. An event organised by someone else can be changed only where they let
     guests do so; otherwise the call is refused and says whose event it is.
@@ -180,7 +185,8 @@ async def google_calendar_update_event(
         guests = [g for g in guests if str(g.get("email") or "").lower() not in removing]
         guests += [{"email": a} for a in adding if a not in have]
         body["attendees"] = guests
-    params = {"sendUpdates": "all" if (guests or event.get("attendees")) else "none"}
+    has_guests = bool(guests or event.get("attendees"))
+    params = {"sendUpdates": "all" if has_guests and notify_guests is not False else "none"}
     if video_call is True and not event.get("hangoutLink"):
         seed = f"{calendar}|{target}|meet"
         body["conferenceData"] = {"createRequest": {

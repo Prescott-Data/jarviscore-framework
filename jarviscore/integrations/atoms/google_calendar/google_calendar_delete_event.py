@@ -1,10 +1,10 @@
 ATOM_POLICY = {
     "effect": "destructive",
     "approval": "required",
-    "idempotency_fields": ["event_id", "title", "calendar_id", "whole_series"],
+    "idempotency_fields": ["event_id", "title", "calendar_id", "whole_series", "notify_guests"],
     "consequence": (
         "Cancels one calendar event the person organises; its guests are emailed the "
-        "cancellation."
+        "cancellation unless notify_guests is false."
     ),
 }
 
@@ -36,8 +36,11 @@ def _consequence(params: dict) -> str:
         what = f'Cancels "{title}" and every occurrence of it, if it repeats'
     else:
         what = f'Cancels "{title}": this one event (this one occurrence, if it repeats)'
-    return (f"{what}. Its guests are emailed Google's cancellation, which carries no "
-            "message. It cannot be undone from here.")
+    if params.get("notify_guests") is False:
+        told = "Its guests are not emailed"
+    else:
+        told = "Its guests are emailed Google's cancellation, which carries no message"
+    return f"{what}. {told}. It cannot be undone from here."
 
 
 async def google_calendar_delete_event(
@@ -45,8 +48,10 @@ async def google_calendar_delete_event(
     title: str,
     whole_series: bool = False,
     calendar_id: str = "primary",
+    notify_guests: bool = True,
 ) -> dict:
-    """Cancel an event the person organises. Its guests are emailed the cancellation.
+    """Cancel an event the person organises. Its guests are emailed the cancellation
+    unless `notify_guests` is false.
 
     `event_id` is the event's id from google_calendar_list_events and `title` its title as
     listed there: the call is refused when the two do not belong together, so the approval
@@ -59,7 +64,7 @@ async def google_calendar_delete_event(
     else is not cancelled here (it would vanish from the person's calendar and tell
     nobody): decline it with google_calendar_respond_to_event.
 
-    Returns `cancelled`, `summary`, `start`, `whole_series`, `guests` (who was emailed)
+    Returns `cancelled`, `summary`, `start`, `whole_series`, `guests`, `guests_emailed`
     and `already` true when it had been cancelled before this call.
     https://developers.google.com/workspace/calendar/api/v3/reference/events/delete
     """
@@ -85,6 +90,7 @@ async def google_calendar_delete_event(
         "start": start.get("dateTime") or start.get("date"),
         "whole_series": series or (whole_series is True and bool(event.get("recurrence"))),
         "guests": guests,
+        "guests_emailed": bool(guests) and notify_guests is not False,
         "already": False,
     }
     if event.get("status") == "cancelled":
@@ -101,13 +107,14 @@ async def google_calendar_delete_event(
                          "the id of the occurrence to cancel, or whole_series true."}
     target = event["recurringEventId"] if series else event_id
     gone = await nexus_call(  # noqa: F821
-        "DELETE", f"{_API}/{calendar}/events/{target}", params={"sendUpdates": "all"})
+        "DELETE", f"{_API}/{calendar}/events/{target}",
+        params={"sendUpdates": "none" if notify_guests is False else "all"})
     if gone["status_code"] == 410:  # Google: already deleted
         return {"success": True, "data": {**out, "already": True}, "error": None}
     if not gone["ok"] and gone["status_code"] != 204:
         return {"success": False, "data": None,
                 "error": f"the event was not cancelled: {_reason(gone)}"}
-    if guests:
+    if out["guests_emailed"]:
         out["note"] = ("The guests were emailed Google's cancellation, which carries no "
                        "message. To say why, email them.")
     return {"success": True, "data": out, "error": None}

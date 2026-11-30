@@ -175,37 +175,23 @@ async def test_find_events_pages_and_says_googles_reason_when_refused():
 
 
 @pytest.mark.asyncio
-async def test_a_crowded_period_is_told_in_less_detail_and_always_fits():
-    import json
-
-    def crowded(n, guests=80, words=5000):
-        return [{**EVENT, "id": f"e{i}", "description": "x" * words,
-                 "start": {"dateTime": f"2026-11-24T{8 + i % 12:02d}:00:00-05:00"},
-                 "attendees": [{"email": f"guest{g}@example.com", "responseStatus": "accepted"}
-                               for g in range(guests)]} for i in range(n)]
-
-    # a quiet day keeps everything
-    tool, _ = load("google_calendar_list_events", lambda *a: {"items": crowded(3)})
-    out = await tool(time_min="2026-11-24T00:00:00Z", time_max="2026-11-25T00:00:00Z")
-    event = out["data"]["events"][0]
-    assert len(event["guests"]) == 20 and event["guest_count"] == 80
-    assert len(event["description"]) == 401
-    # the sandbox shows `data` twice (docs/tools.md): under 10,000 here is under 20,000 there
-    for many in (12, 25, 50):
-        tool, _ = load("google_calendar_list_events",
-                       lambda *a, many=many: {"items": crowded(many), "nextPageToken": "p2"})
-        out = await tool(time_min="2026-11-24T00:00:00Z", time_max="2026-11-25T00:00:00Z",
-                         max_results=50)
-        data = out["data"]
-        assert len(json.dumps(out)) < 10_000, many
-        assert all(e["guest_count"] == 80 for e in data["events"])
-        if data["count"] < many:
-            # what did not fit is reached by time, and the page token is not offered with it
-            assert data["continue_from"] == f"2026-11-24T{8 + data['count'] % 12:02d}:00:00-05:00"
-            assert "next_page_token" not in data
-        else:
-            assert data["next_page_token"] == "p2"
-    assert data["count"] < 50  # fifty crowded events do not fit, and the answer says so
+async def test_every_event_is_given_whole_and_the_period_pages():
+    """The atom does not size the answer: the Kernel sizes what the agent sees. Every
+    guest, every note and the whole description are given; more events come by page."""
+    events = [{**EVENT, "id": f"e{i}", "description": "x" * 5000,
+               "start": {"dateTime": f"2026-11-24T{8 + i:02d}:00:00-05:00"},
+               "attendees": [{"email": f"guest{g}@example.com", "responseStatus": "accepted",
+                              "comment": "y" * 500} for g in range(80)]} for i in range(3)]
+    tool, calls = load("google_calendar_list_events",
+                       lambda *a: {"items": events, "nextPageToken": "p2"})
+    out = await tool(time_min="2026-11-24T00:00:00Z", time_max="2026-11-25T00:00:00Z",
+                     max_results=3)
+    data = out["data"]
+    assert data["count"] == 3 and data["next_page_token"] == "p2"
+    first = data["events"][0]
+    assert len(first["guests"]) == first["guest_count"] == 80
+    assert len(first["description"]) == 5000 and len(first["guests"][0]["comment"]) == 500
+    assert calls[0][2]["params"]["maxResults"] == 3
 
 
 # ── list_calendars ───────────────────────────────────────────────────────────
@@ -614,3 +600,37 @@ def test_the_helpers_two_atoms_share_are_the_same_in_each():
     for name in ("_reason", "_same"):
         copies = {helper(p, name) for p in DIR.glob("google_calendar_*.py")} - {None}
         assert len(copies) == 1, name
+
+
+# ── who is emailed is the caller's choice ───────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_a_change_or_an_answer_can_be_made_without_emailing_anyone():
+    tool, calls = load("google_calendar_update_event", one(EVENT))
+    out = await tool(event_id="e1", title="call with sam", start="2026-11-24T14:00:00-05:00",
+                     notify_guests=False)
+    assert calls[-1][2]["params"] == {"sendUpdates": "none"}
+    assert out["data"]["guests_emailed"] is False
+
+    tool, calls = load("google_calendar_respond_to_event", answering(THEIRS))
+    out = await tool(event_id="e2", title="board prep", response="accepted",
+                     notify_organizer=False)
+    assert calls[-1][2]["params"] == {"sendUpdates": "none"}
+    assert out["data"]["organizer_emailed"] is False
+
+
+def test_whether_anyone_is_emailed_is_part_of_each_calls_identity_and_its_wording():
+    for name, field in (("google_calendar_update_event", "notify_guests"),
+                        ("google_calendar_delete_event", "notify_guests"),
+                        ("google_calendar_respond_to_event", "notify_organizer")):
+        assert field in atom(name).policy.idempotency_fields, name
+    quiet = consequence("google_calendar_update_event",
+                        {"title": "Call", "new_title": "Chat", "notify_guests": False})
+    assert "Nobody is emailed" in quiet
+    quiet = consequence("google_calendar_delete_event",
+                        {"title": "Call", "notify_guests": False})
+    assert "not emailed" in quiet
+    quiet = consequence("google_calendar_respond_to_event",
+                        {"title": "Call", "response": "accepted", "notify_organizer": False})
+    assert "not emailed" in quiet
