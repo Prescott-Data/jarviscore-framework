@@ -1,5 +1,3 @@
-import json
-
 ATOM_POLICY = {
     "effect": "read",
     "approval": "never",
@@ -7,14 +5,10 @@ ATOM_POLICY = {
 
 # gmail_get_message reads one message whole, and a long conversation read that way is
 # each message quoting all the ones before it. This reads the conversation once: every
-# message's headers, and its own words without the quoted ones, sized to be read whole.
+# message's headers and its own words, a page of messages at a time, newest page first.
 
 _BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
-
-# The answer is sized to be read whole by a model: the text of a conversation is kept to
-# this much in all.
-_ROOM = 9000
-_MOST = 20  # messages of one conversation shown
+_MOST = 50  # messages in one page
 
 
 def _reason(resp: dict) -> str:
@@ -76,8 +70,10 @@ def _text(payload: dict) -> tuple:
 
 
 def _own_words(text: str) -> str:
-    """A message's text without what it quotes from earlier ones: the lines a mail client
-    marks with ">" and everything from its "On ... wrote:" line down."""
+    """A message's text without what it quotes from earlier ones, as the common mail
+    clients mark it: lines starting with ">", an "On ... wrote:" line (English clients)
+    and an Outlook "-----Original Message-----" or "From:" block. Mail that quotes another
+    way keeps its quote; the full text is always available (include_quoted)."""
     import re
 
     kept = []
@@ -108,37 +104,45 @@ async def _named(messages: list) -> None:
         m["labels"] = [names.get(i, i) for i in m.get("labels") or []]
 
 
-async def gmail_read_thread(thread_id: str, max_chars: int = 9000) -> dict:
-    """Read one conversation: every message in it, oldest first, the newest last.
+async def gmail_read_thread(thread_id: str, offset: int = 0, limit: int = 20,
+                            include_quoted: bool = False) -> dict:
+    """Read one conversation, a page of messages at a time, each page oldest first.
 
     `thread_id` is a message's `thread_id` from gmail_list_headers. Each message has: `id`
     (what gmail_draft_reply and gmail_draft_forward take), from, to, cc, date, subject,
     `labels` (UNREAD, INBOX, STARRED, SENT, DRAFT and the person's own), `attachments`
-    (names only; their contents cannot be read here) and `text`: the message's own words,
-    with what it quotes from earlier messages left out.
+    (names only; their contents cannot be read here) and `text`, given whole.
 
-    The whole answer is kept within `max_chars` (at most 9000). The newest messages are
-    given in full first; an older one that does not fit keeps its beginning and has `cut`
-    true with its `length`. To read one such message whole, use gmail_get_message with
-    its id. A conversation of more than 20 messages is read from its last 20, and
-    `earlier_messages_not_shown` says how many came before.
+    By default `text` is the message's own words, with what it quotes from earlier
+    messages left out, and `quoted_chars` says how much was left out. With
+    `include_quoted` true, `text` is the message as sent.
+
+    The first page is the newest `limit` messages (1 to 50, default 20); `total` is the
+    number in the conversation. When older messages remain, `next_offset` is given: call
+    again with it as `offset` for the page before.
     https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.threads/get
     """
     thread_id = str(thread_id or "").strip()
     if not thread_id:
         return {"success": False, "data": None, "error": "a thread id is needed"}
+    limit = max(1, min(int(limit or 20), _MOST))
+    offset = max(0, int(offset or 0))
     got = await nexus_call(  # noqa: F821
         "GET", f"{_BASE}/threads/{thread_id}", params={"format": "full"})
     if not got["ok"]:
         return {"success": False, "data": None,
                 "error": f"the conversation could not be read: {_reason(got)}"}
+    every = (got["json"] or {}).get("messages") or []
+    total = len(every)
+    end = max(0, total - offset)
+    start = max(0, end - limit)
     messages = []
-    for message in (got["json"] or {}).get("messages") or []:
+    for message in every[start:end]:
         payload = message.get("payload") or {}
         headers = {h.get("name", "").lower(): h.get("value", "")
                    for h in payload.get("headers") or []}
         text, files = _text(payload)
-        messages.append({
+        entry = {
             "id": message.get("id"),
             "from": headers.get("from", ""),
             "to": _addresses(headers.get("to")),
@@ -147,33 +151,24 @@ async def gmail_read_thread(thread_id: str, max_chars: int = 9000) -> dict:
             "subject": headers.get("subject", ""),
             "labels": message.get("labelIds") or [],
             "attachments": files,
-            "text": _own_words(text) or text,
-        })
+            "text": text,
+        }
+        if not include_quoted:
+            own = _own_words(text) or text
+            if len(own) < len(text):
+                entry["text"], entry["quoted_chars"] = own, len(text) - len(own)
+        messages.append(entry)
     await _named(messages)
-    # The newest messages matter most: a very long conversation is read from its last
-    # _MOST messages, and what the headers take is counted before the text is shared out.
-    earlier = max(0, len(messages) - _MOST)
-    messages = messages[earlier:]
-    headers_take = len(json.dumps([{**m, "text": ""} for m in messages]))
-    room = max(1000, min(int(max_chars or _ROOM), _ROOM) - headers_take)
-    least = min(300, room // max(1, len(messages)))  # every message keeps its beginning
-    for at, message in enumerate(reversed(messages)):
-        older = len(messages) - at - 1
-        allowed = max(least, room - older * least)
-        text = message["text"]
-        if len(text) > allowed:
-            message["length"], message["cut"] = len(text), True
-            message["text"] = text[:allowed].rstrip() + "…"
-        room = max(0, room - len(message["text"]))
     subject = next((m["subject"] for m in messages if m["subject"]), "")
     return {
         "success": True,
         "data": {
             "thread_id": thread_id,
             "subject": subject,
-            "count": len(messages) + earlier,
+            "total": total,
+            "offset": offset,
             "messages": messages,
-            **({"earlier_messages_not_shown": earlier} if earlier else {}),
+            **({"next_offset": offset + len(messages)} if start > 0 else {}),
         },
         "error": None,
     }

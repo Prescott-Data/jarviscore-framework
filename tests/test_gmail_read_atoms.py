@@ -3,7 +3,6 @@ quoting, the drafts, the labels, and who the person writes with."""
 
 import base64
 import email
-import json
 
 import pytest
 
@@ -157,36 +156,49 @@ async def test_a_conversation_is_read_oldest_first_without_the_quoting():
     out = await tool(thread_id="t1")
     assert calls[0][1] == "threads/t1" and calls[0][2]["params"] == {"format": "full"}
     data = out["data"]
-    assert data["count"] == 3 and data["subject"] == "Contract terms"
+    assert data["total"] == 3 and data["subject"] == "Contract terms"
+    assert "next_offset" not in data
     assert [m["id"] for m in data["messages"]] == ["m1", "m2", "m3"]
     assert data["messages"][0]["cc"] == ["ann@x.com"]
+    assert "quoted_chars" not in data["messages"][0]
     assert data["messages"][1]["text"] == "Works for me."
+    assert data["messages"][1]["quoted_chars"] > 0
     assert data["messages"][2]["text"] == "Great, see you then."
     assert data["messages"][2]["labels"] == ["INBOX", "UNREAD"]
     assert data["messages"][2]["attachments"] == ["agenda.pdf"]
 
 
 @pytest.mark.asyncio
-async def test_a_long_conversation_fits_and_the_newest_message_is_the_one_kept_whole():
-    thread = {"messages": [
-        message(f"m{i}", "Dana <c@x.com>", f"Message {i}. " + "word " * 1500)
-        for i in range(12)
-    ] + [message("m12", "Dana <c@x.com>", "The answer is yes. " * 20)]}
+async def test_the_quoted_text_is_there_when_asked_for():
+    """The quote markers are those of common (English) clients; a caller that needs what
+    was quoted, or reads mail quoted another way, asks for the message as sent."""
+    quoted = "Works for me.\n\nOn Mon, 23 Nov 2026 at 09:00, Dana <c@x.com> wrote:\n> Thanks"
+    tool, _ = load("gmail_read_thread",
+                   lambda *a: {"messages": [message("m2", ME, quoted, to="c@x.com")]})
+    out = await tool(thread_id="t1", include_quoted=True)
+    first = out["data"]["messages"][0]
+    assert first["text"] == quoted and "quoted_chars" not in first
+
+
+@pytest.mark.asyncio
+async def test_a_long_conversation_pages_from_the_newest_and_every_text_is_whole():
+    """The atom does not size the answer: the Kernel sizes what the agent sees. It pages
+    and says how many there are."""
+    thread = {"messages": [message(f"m{i}", "Dana <c@x.com>", f"Message {i}. " + "word " * 1500)
+                           for i in range(45)]}
     tool, _ = load("gmail_read_thread", lambda *a: thread)
-    out = await tool(thread_id="t1")
-    messages = out["data"]["messages"]
-    assert len(json.dumps(out)) < 10_000  # shown twice by the sandbox: still under 20,000
-    assert "cut" not in messages[-1] and messages[-1]["text"].startswith("The answer is yes.")
-    assert messages[0]["cut"] and messages[0]["length"] > 7000
-    assert messages[0]["text"].startswith("Message 0.")  # every message keeps its beginning
+    first = (await tool(thread_id="t1"))["data"]
+    assert first["total"] == 45 and first["offset"] == 0
+    assert [m["id"] for m in first["messages"]] == [f"m{i}" for i in range(25, 45)]
+    assert all(len(m["text"]) > 7000 and "cut" not in m for m in first["messages"])
+    second = (await tool(thread_id="t1", offset=first["next_offset"]))["data"]
+    assert [m["id"] for m in second["messages"]] == [f"m{i}" for i in range(5, 25)]
+    last = (await tool(thread_id="t1", offset=second["next_offset"]))["data"]
+    assert [m["id"] for m in last["messages"]] == [f"m{i}" for i in range(5)]
+    assert "next_offset" not in last
+    small = (await tool(thread_id="t1", limit=3))["data"]
+    assert [m["id"] for m in small["messages"]] == ["m42", "m43", "m44"]
     assert not (await tool(thread_id=""))["success"]
-    endless = {"messages": [message(f"m{i}", "Dana <c@x.com>", "word " * 900)
-                            for i in range(60)]}
-    tool, _ = load("gmail_read_thread", lambda *a: endless)
-    out = await tool(thread_id="t1")
-    assert len(json.dumps(out)) < 10_000 and out["data"]["count"] == 60
-    assert out["data"]["earlier_messages_not_shown"] == 40
-    assert out["data"]["messages"][-1]["id"] == "m59"
 
 
 @pytest.mark.asyncio
@@ -264,6 +276,7 @@ async def test_a_name_is_resolved_from_the_persons_own_mail():
     assert people[2]["automated"] and "automated" not in people[0]
     assert people[0]["name"] == "Sam Rivera"
     assert ME not in [p["email"] for p in people]
+    assert out["data"]["count"] == out["data"]["total"] == 3  # nothing held back
     one = await tool(name="sam rivera")
     assert [p["email"] for p in one["data"]["people"]] == [
         "sam@rivera.co", "comments-noreply@docs.example.com"]

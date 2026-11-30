@@ -29,7 +29,8 @@ async def gmail_find_correspondents(name: str) -> dict:
     it), `email`, `messages` (how many of the recent messages they were on) and `last`
     (the date of the newest). The person's own address is left out, and an address
     that only sends notifications in someone's name (a no-reply address) comes last with
-    `automated` true: it is not theirs to write to. When exactly one
+    `automated` true: it is not theirs to write to. At most 10 are given; `total` says
+    how many matched (a longer name narrows them). When exactly one
     person fits, use that address and say which you used; when several fit, ask which;
     when none does, say the mail holds nobody of that name.
     https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/list
@@ -82,9 +83,10 @@ async def gmail_find_correspondents(name: str) -> dict:
             person["messages"] += 1
             person["name"] = person["name"] or shown.strip()
             person["last"] = person["last"] or headers.get("date", "")  # newest comes first
-    found = sorted(
-        people.values(), key=lambda p: (bool(p.get("automated")), -p["messages"]))[:10]
-    out = {"people": found, "count": len(found), "looked_at": "the newest "
+    ranked = sorted(
+        people.values(), key=lambda p: (bool(p.get("automated")), -p["messages"]))
+    found = ranked[:10]  # the most frequent; `total` says how many matched
+    out = {"people": found, "count": len(found), "total": len(ranked), "looked_at": "the newest "
            f"{_READ} messages to, from or copying {term!r}"}
     if not found:
         out["note"] = f"No one named {term!r} is on the person's recent mail."
