@@ -659,7 +659,8 @@ CALENDAR_DELETE_ATOM = (
 class TestCalendarGuestsAreEmailed:
     """Google's Calendar API emails guests only when the request says sendUpdates=all; the
     default is silence, so an invite created through the atom reached guests' calendars
-    without the invitation email. Both writes now ask for the email."""
+    without the invitation email. Both writes ask for the email unless the caller says not to
+    (notify_guests), and the choice is part of what makes two calls the same call."""
 
     async def _run(self, path, name, params):
         calls = []
@@ -703,4 +704,25 @@ class TestCalendarGuestsAreEmailed:
         method, url, kwargs = calls[0]
         assert method == "DELETE" and url.endswith("/events/ev1")
         assert kwargs["params"] == {"sendUpdates": "all"}
+
+    async def test_the_caller_can_choose_no_email(self):
+        _, calls = await self._run(
+            CALENDAR_CREATE_ATOM, "google_calendar_create_event",
+            {"summary": "Call", "start_datetime": "2026-11-17T19:00:00+03:00",
+             "end_datetime": "2026-11-17T20:00:00+03:00", "attendees": ["guest@example.com"],
+             "notify_guests": False},
+        )
+        assert calls[0][2]["params"] == {"sendUpdates": "none"}
+        _, calls = await self._run(
+            CALENDAR_DELETE_ATOM, "google_calendar_delete_event",
+            {"event_id": "ev1", "notify_guests": False},
+        )
+        assert calls[0][2]["params"] == {"sendUpdates": "none"}
+
+    def test_whether_guests_are_emailed_is_part_of_the_call_s_identity(self):
+        for path, name in ((CALENDAR_CREATE_ATOM, "google_calendar_create_event"),
+                           (CALENDAR_DELETE_ATOM, "google_calendar_delete_event")):
+            atom = read_contract(open(path, encoding="utf-8").read(),
+                                 system="google_calendar", expected_name=name).atom
+            assert "notify_guests" in atom.policy.idempotency_fields
 
