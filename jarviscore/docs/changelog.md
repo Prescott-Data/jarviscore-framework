@@ -99,8 +99,25 @@ pause work instead of failing it, and Gemini tool turns that replay. Upgrading: 
   `LLM_MODEL_CONTEXT_WINDOWS` to the window you want to pay for.
 - **A call repeated in one reply runs once**, and the same reply's parallel calls
   count as one turn.
+- **A chat surface chooses what it shows of the feed by kind** (`ChatSurface.show_item`). The
+  conversation passes each feed line's `FeedItem`, whose `kind` is the room event type or
+  `progress`; the default calls `say` as before, and a surface may return `""` to post nothing.
+  The hello a room posts on a new surface goes through it as `surface.connected`. (#291)
 
 ### Fixed
+
+- **`google_drive_get_document` reads every tab.** A document with tabs came back as its first
+  tab, reported as the whole document. The first tab is still returned by default, with `tabs`
+  (each tab's id, title and size) and a `note` naming what was left out; `tab=<title or id>`
+  reads another and `tab="all"` reads every one. Tables, tables of contents, rich links and
+  person chips are read. (#301)
+- **The trace scrubber masks credentials under quoted keys** (JSON text, and JSON held in a
+  string), adds `client_secret` and `private_key`, and masks credentials known by their shape
+  wherever they sit: PEM private keys, JWTs and common provider prefixes. (#302)
+- **An atom's "already ran" record is kept inside its workflow.** It was keyed by the atom and
+  its idempotency fields alone, so a later, separate request for the same write was told it had
+  already run. Retries within a workflow are still recognised; records written before the
+  upgrade are under the old key, so one retry that straddles it could repeat a write. (#305)
 
 - **`LLM_TIMEOUT` bounds Gemini and Vertex AI calls.** The google-genai clients were
   built without a timeout and waited for a response with no limit.
