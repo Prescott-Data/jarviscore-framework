@@ -99,6 +99,23 @@ def _function_calls(tool_calls: Any) -> list[dict[str, str]]:
     return calls
 
 
+def _claude_declined(message: Any, model: str) -> Optional[Dict[str, Any]]:
+    """The decline a finished Claude message carries, or None.
+
+    A safety classifier's decline is ``stop_reason: "refusal"`` with ``stop_details``
+    naming a category. A streamed reply's final message carries the same two fields, so
+    this reads either.
+    """
+    if getattr(message, "stop_reason", None) != "refusal":
+        return None
+    details = getattr(message, "stop_details", None)
+    if isinstance(details, dict):
+        category = details.get("category")
+    else:
+        category = getattr(details, "category", None)
+    return {"model": model, "category": category}
+
+
 def _completion_fields(finish_reason: Any, **metadata: Any) -> dict[str, Any]:
     """Expose the native reason and retain provider-specific completion evidence."""
     reason = _metadata_value(finish_reason)
@@ -1548,38 +1565,61 @@ class UnifiedLLMClient:
         model = kwargs.pop('model', None) or self.config.get('claude_model', 'claude-sonnet-4')
         start_time = time.time()
 
-        # Prepare request kwargs
-        request_kwargs = {
-            "model": model,
-            "max_tokens": max_tokens,
-            "messages": conv_messages
-        }
-        if tools:
-            request_kwargs["tools"] = native_tools.anthropic_tools(tools)
-            request_kwargs["tool_choice"] = native_tools.anthropic_tool_choice(
-                tool_choice, parallel_tool_calls,
-                forceable=self._takes_forced_tool_use(model),
-            )
+        def request_for(model: str) -> Dict[str, Any]:
+            """The request as this model takes it: tool choice and effort are per model."""
+            request_kwargs = {
+                "model": model,
+                "max_tokens": max_tokens,
+                "messages": conv_messages
+            }
+            if tools:
+                request_kwargs["tools"] = native_tools.anthropic_tools(tools)
+                request_kwargs["tool_choice"] = native_tools.anthropic_tool_choice(
+                    tool_choice, parallel_tool_calls,
+                    forceable=self._takes_forced_tool_use(model),
+                )
+            # Current Claude models refuse sampling parameters: a temperature is sent only
+            # when the call or LLM_TEMPERATURE set one, and never to a model declared not to
+            # take one (LLM_MODEL_SAMPLING), since framework calls name one of their own.
+            if temperature_set and self._takes_sampling(model):
+                request_kwargs["temperature"] = temperature
+            # Claude's depth of thought is its effort.
+            level = self._reasoning_level(model, requested_reasoning)
+            if level:
+                request_kwargs["output_config"] = {"effort": level}
+            # Only add system if it exists (Claude API requires it to be string or not present)
+            if system_msg:
+                request_kwargs["system"] = system_msg
+            return request_kwargs
 
-        # Current Claude models refuse sampling parameters: a temperature is sent only when
-        # the call or LLM_TEMPERATURE set one, and never to a model declared not to take one
-        # (LLM_MODEL_SAMPLING), since framework calls name one of their own.
-        if temperature_set and self._takes_sampling(model):
-            request_kwargs["temperature"] = temperature
-
-        # Claude's depth of thought is its effort.
-        level = self._reasoning_level(model, requested_reasoning)
-        if level:
-            request_kwargs["output_config"] = {"effort": level}
-
-        # Only add system if it exists (Claude API requires it to be string or not present)
-        if system_msg:
-            request_kwargs["system"] = system_msg
-
-        response = await asyncio.to_thread(
-            self.claude_client.messages.create,
-            **request_kwargs
-        )
+        response = await self._claude_message(request_for(model))
+        attempts = [(model, response)]
+        # A safety classifier may decline a request: stop_reason "refusal", no content, a
+        # category (benign work trips them too). Returned as it is, a declined turn reads to
+        # the caller as a model that said nothing. Where a fallback model is declared, the
+        # same request, shaped for that model, is asked of it once.
+        declined = _claude_declined(response, model)
+        if declined:
+            fallback = self.config.get("claude_refusal_fallback_model")
+            if fallback and fallback != model:
+                logger.warning("[claude] %s declined the request (%s); asking %s",
+                               model, declined["category"] or "no category", fallback)
+                model = fallback
+                response = await self._claude_message(request_for(model))
+                attempts.append((model, response))
+                again = _claude_declined(response, model)
+                if again:
+                    logger.warning("[claude] the fallback %s declined the request too (%s)",
+                                   model, again["category"] or "no category")
+                    declined = {**declined, "fallback": again}
+            elif fallback:
+                logger.warning("[claude] %s declined the request (%s); it is the declared "
+                               "fallback model, so nothing else is asked",
+                               model, declined["category"] or "no category")
+            else:
+                logger.warning("[claude] %s declined the request (%s) and no fallback model "
+                               "is declared (CLAUDE_REFUSAL_FALLBACK_MODEL)",
+                               model, declined["category"] or "no category")
 
         duration = time.time() - start_time
         content = "".join(
@@ -1587,12 +1627,18 @@ class UnifiedLLMClient:
             if getattr(block, "text", None)
         )
 
-        # Calculate cost; Claude's input_tokens excludes cache reads, which bill at the cached rate.
-        cache_reads = getattr(response.usage, "cache_read_input_tokens", 0) or 0
-        cost, price_source = _call_cost(
-            model, response.usage.input_tokens + cache_reads,
-            response.usage.output_tokens, cache_reads,
-        )
+        # Calculate cost; Claude's input_tokens excludes cache reads, which bill at the cached
+        # rate. Every attempt is counted: a declined one is billed for what it read and wrote.
+        cost, price_source, tokens_in, tokens_out = 0.0, None, 0, 0
+        for asked, answer in attempts:
+            cache_reads = getattr(answer.usage, "cache_read_input_tokens", 0) or 0
+            attempt_cost, price_source = _call_cost(
+                asked, answer.usage.input_tokens + cache_reads,
+                answer.usage.output_tokens, cache_reads,
+            )
+            cost += attempt_cost
+            tokens_in += answer.usage.input_tokens
+            tokens_out += answer.usage.output_tokens
 
         return {
             "content": content,
@@ -1603,17 +1649,27 @@ class UnifiedLLMClient:
                 stop_reason=getattr(response, "stop_reason", None),
                 stop_sequence=getattr(response, "stop_sequence", None),
                 usage=response.usage,
+                **({"declined": declined} if declined else {}),
             ),
             "tool_calls": native_tools.anthropic_calls(response.content),
             "tokens": {
-                "input": response.usage.input_tokens,
-                "output": response.usage.output_tokens,
-                "total": response.usage.input_tokens + response.usage.output_tokens
+                "input": tokens_in,
+                "output": tokens_out,
+                "total": tokens_in + tokens_out
             },
             "cost_usd": cost,
             "model": model,
             "duration_seconds": duration
         }
+
+    async def _claude_message(self, request_kwargs: Dict[str, Any]) -> Any:
+        """Ask Claude and return the finished message.
+
+        Every way a turn is sent comes through here, a whole reply now and a streamed one
+        (the SDK's final message) when that path is added, so that the refusal check and the
+        fallback in _call_claude read the same finished message whichever way it arrived.
+        """
+        return await asyncio.to_thread(self.claude_client.messages.create, **request_kwargs)
 
     def _messages_to_prompt(self, messages: List[Dict]) -> str:
         """Convert OpenAI message format to plain text prompt."""
