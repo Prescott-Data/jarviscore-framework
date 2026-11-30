@@ -31,6 +31,19 @@ All notable changes to JarvisCore Framework are documented here. This project fo
 
 ---
 
+## Unreleased
+
+### Changed
+
+- **Breaking:** `gmail_create_draft` and `gmail_send_email` take `cc` and `bcc` and build
+  the message with `email.message` (a subject with a line break no longer adds a header).
+  Both now return `{success, data, error}`. `gmail_create_draft`'s `draft_id` moves under
+  `data`, with `thread_id`, the recipients and the subject; `message_id` is no longer
+  returned. `gmail_send_email`'s `message_id` and `thread_id` move under `data`, with
+  `sent`, the recipients and the subject. `body_type` is still accepted.
+
+---
+
 ## 3.1.0 <span class="changelog-date">2026-11-29</span>
 
 <div class="changelog-meta" markdown>
