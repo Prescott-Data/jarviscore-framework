@@ -31,6 +31,19 @@ All notable changes to JarvisCore Framework are documented here. This project fo
 
 ---
 
+## Unreleased
+
+### Added
+
+- Gmail atoms that write: `gmail_draft_reply` (in its conversation, reply-all),
+  `gmail_draft_forward`, `gmail_send_draft` (sends the draft itself, once the call
+  describes it), `gmail_triage_threads` (archive, read, star, label, by conversation),
+  `gmail_trash_threads` (each subject checked first), `gmail_create_label` and
+  `gmail_delete_label`. Each that waits for approval words the request from the call's
+  arguments (`_consequence`).
+
+---
+
 ## 3.1.0 <span class="changelog-date">2026-11-29</span>
 
 <div class="changelog-meta" markdown>
