@@ -1,3 +1,5 @@
+import time
+import json
 """Agents do work in a room through the real mesh, and it comes back as a proposal."""
 
 import asyncio
@@ -276,6 +278,89 @@ async def test_work_the_agents_could_not_plan_fails_with_the_reason(team, monkey
 
     failed = next(e for e in room.events() if e["type"] == "ask.failed")
     assert "could not plan this" in failed["error"], "not reported as a timeout"
+
+
+async def test_planning_waits_out_a_provider_outage_instead_of_failing_the_goal(
+    team, monkeypatch,
+):
+    """A goal submitted while the model gateway is closed is planned when it reopens."""
+    from jarviscore.orchestration.budget import ProviderUnavailable
+    from jarviscore.planning.mesh_planner import MeshPlanner
+
+    room, coder = team
+    mesh = room.mesh
+    calls = []
+
+    async def plan(self, *args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise ProviderUnavailable("All LLM providers failed. Last error: Connection error.")
+        raise ValueError("planned again after the wait")
+
+    monkeypatch.setattr(MeshPlanner, "plan", plan)
+    monkeypatch.setattr(mesh, "_planning_llm", lambda: object())
+    workflow_id = "planning-outage"
+    worker = asyncio.create_task(mesh._run_mesh_planner_worker())
+    try:
+        submitted = asyncio.create_task(mesh.submit_goal("Inspect the source files",
+                                                         workflow_id=workflow_id))
+        await submitted
+        for _ in range(200):
+            status = room.redis_store.get_workflow_planning_status(workflow_id) or {}
+            if status.get("status") == "waiting_for_provider":
+                break
+            await asyncio.sleep(0.01)
+        assert status["status"] == "waiting_for_provider", status
+        assert status["not_before"] > time.time() + 30
+        assert workflow_id in room.redis_store.get_pending_workflow_goals()
+        await asyncio.sleep(0.1)
+        assert len(calls) == 1  # Not retried before the wait ends.
+        status["not_before"] = 0
+        room.redis_store._redis.set(f"workflow_planning_status:{workflow_id}",
+                                    json.dumps(status))
+        for _ in range(500):
+            if len(calls) == 2:
+                break
+            await asyncio.sleep(0.01)
+        assert len(calls) == 2  # Planned again once the wait ended.
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
+async def test_resumed_work_without_a_plan_or_failure_keeps_lost_work_outcome(team):
+    from jarviscore.room.work import resume, unfinished
+
+    room, coder = team
+    workflow = "resumed-unplanned-work"
+    room.note("ask.started", by=alice.id, by_name=alice.name, goal="Review the harbor charter",
+              workflow_id=workflow, version=1)
+    assert await resume(room, room.mesh, workflow, timeout=2, lost_after=0) is None
+    ended = [event for event in room.events()
+             if event.get("type") == "ask.failed" and event.get("workflow_id") == workflow]
+    assert len(ended) == 1
+    assert ended[0]["error"] == "the work was lost before it started; ask again"
+    assert "failure" not in ended[0]
+    assert unfinished(room) == []
+    assert coder.tasks == []
+
+
+@pytest.mark.parametrize("status", ["completed", "success"])
+async def test_finished_authored_success_does_not_publish_stale_failure_fields(team, status):
+    from jarviscore.room.work import finish
+
+    room, _ = team
+    workflow = f"finished-authored-{status}"
+    summary = "Read the harbor charter; the support schedule remains unavailable."
+    room.note("ask.started", by=alice.id, by_name=alice.name, goal="Review the harbor charter",
+              workflow_id=workflow, version=1)
+    await finish(room, room.mesh, workflow, {"status": status, "result_summary": summary,
+                                           "error": "An earlier attempt stopped", "failure": {"kind": "prior"}})
+    ended = next(event for event in room.events()
+                 if event.get("type") == "ask.finished" and event.get("workflow_id") == workflow)
+    assert ended["summary"] == summary
+    assert "error" not in ended
+    assert "failure" not in ended
 
 
 async def test_work_that_changes_nothing_proposes_nothing(team):

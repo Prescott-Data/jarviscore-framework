@@ -22,7 +22,11 @@ from jarviscore.execution.governor import current_lane, process_governor, retry_
 from jarviscore.config.paths import runtime_path
 from jarviscore.promo import PROMO_MODEL
 from jarviscore.auth.spending import PersonCharge
-from jarviscore.orchestration.budget import current_workflow_budget
+from jarviscore.orchestration.budget import (
+    ProviderUnavailable,
+    current_workflow_budget,
+    is_provider_outage,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +35,8 @@ logger = logging.getLogger(__name__)
 # is bounded so serializing the evidence can never outlive the call it describes.
 _METADATA_MAX_DEPTH = 6
 _TOKEN_COUNTER = ContextManager()
+# Context taken for a model whose window nobody declared (LLM_DEFAULT_CONTEXT_WINDOW).
+UNDECLARED_CONTEXT_WINDOW = 128_000
 
 
 def _model_dump(value: Any) -> Optional[Dict[str, Any]]:
@@ -47,10 +53,12 @@ def _model_dump(value: Any) -> Optional[Dict[str, Any]]:
 
 def _metadata_value(value: Any, _depth: int = 0, _seen: frozenset = frozenset()) -> Any:
     """Serialize selected SDK completion fields, not the full provider response."""
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
+    # Enums first: SDK enums such as google-genai's FinishReason are str-enums, and str()
+    # of one is "FinishReason.STOP", not its value.
     if isinstance(value, Enum):
         return _metadata_value(value.value, _depth, _seen)
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
     if _depth >= _METADATA_MAX_DEPTH or id(value) in _seen:
         return repr(value)
     seen = _seen | {id(value)}
@@ -487,7 +495,9 @@ class UnifiedLLMClient:
             gemini_key = self.config.get('gemini_api_key')
             if gemini_key:
                 try:
-                    self.gemini_client = genai.Client(api_key=gemini_key)
+                    self.gemini_client = genai.Client(
+                        api_key=gemini_key, http_options=self._google_http_options()
+                    )
                     self.gemini_model = self.config.get('gemini_model', 'gemini-2.0-flash')
                     self.provider_order.append(LLMProvider.GEMINI)
                     logger.info(f"✓ Gemini provider available: {self.gemini_model}")
@@ -504,6 +514,7 @@ class UnifiedLLMClient:
                         vertexai=True,
                         project=vertex_project,
                         location=self.config.get('vertex_ai_location', 'us-central1'),
+                        http_options=self._google_http_options(),
                     )
                     self.vertex_ai_model = self.config.get('vertex_ai_model', 'gemini-2.5-flash')
                     self.provider_order.append(LLMProvider.VERTEX_AI)
@@ -558,6 +569,23 @@ class UnifiedLLMClient:
             or None
         )
 
+    def _reasoning_level(self, model: Optional[str], requested: Optional[str] = None) -> Optional[str]:
+        """How long this call reasons: the call's own level, else the model's declared one.
+
+        Only a model declared in LLM_MODEL_REASONING_LEVELS takes a level: a model that does
+        not would refuse the request, so a level asked of it is left out and logged once."""
+        declared = self.config.get("llm_model_reasoning_levels") or {}
+        if (model or "") not in declared:
+            if requested:
+                noted = self.__dict__.setdefault("_undeclared_reasoning", set())
+                if model not in noted:
+                    noted.add(model)
+                    logger.info("Reasoning level %r not sent to %s: it is not declared in "
+                                "LLM_MODEL_REASONING_LEVELS", requested, model)
+            return None
+        level = requested or declared[model or ""]
+        return str(level).lower() if level else None
+
     def carries_native_tools(self, model: Optional[str] = None) -> bool:
         """Whether every provider this call could fall back to carries native tool calls.
 
@@ -600,11 +628,33 @@ class UnifiedLLMClient:
         declared = (self.config.get("llm_model_output_limits") or {}).get(model)
         return int(declared or self.config.get("llm_default_max_tokens", 4000))
 
+    def context_window(self, model: Optional[str] = None) -> int:
+        """Tokens the model serving this call can take in: its declared context window.
+
+        A property of the model, declared like its output ceiling
+        (``LLM_MODEL_CONTEXT_WINDOWS``). The kernel sizes what an agent keeps in view
+        from it, so an undeclared model is given ``LLM_DEFAULT_CONTEXT_WINDOW``, a size
+        today's models all hold, rather than one it might not have.
+        """
+        if model is None:
+            provider = (getattr(self, "provider_order", None) or [None])[0]
+            model = {
+                LLMProvider.PROMO: PROMO_MODEL,
+                LLMProvider.AZURE: self.config.get("azure_deployment"),
+                LLMProvider.CLAUDE: self.config.get("claude_model"),
+                LLMProvider.GEMINI: self.config.get("gemini_model"),
+                LLMProvider.VERTEX_AI: self.config.get("vertex_ai_model"),
+                LLMProvider.VLLM: self.config.get("llm_model"),
+            }.get(provider)
+        declared = (self.config.get("llm_model_context_windows") or {}).get(model)
+        return int(declared or self.config.get(
+            "llm_default_context_window", UNDECLARED_CONTEXT_WINDOW))
+
     async def generate(
         self,
         prompt: Optional[str] = None,
         messages: Optional[List[Dict]] = None,
-        temperature: float = 0.7,
+        temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         **kwargs
     ) -> Dict[str, Any]:
@@ -614,12 +664,15 @@ class UnifiedLLMClient:
         Args:
             prompt: Text prompt (if messages not provided)
             messages: OpenAI-style message list [{"role": "user", "content": "..."}]
-            temperature: Sampling temperature (0-1)
+            temperature: Sampling temperature (0-1); the configured LLM_TEMPERATURE
+                when the call names none
             max_tokens: Maximum tokens to generate
             **kwargs: Additional provider-specific options
                 model: Override deployment name (used by kernel tier routing)
                 response_format: e.g. {"type": "json_object"} (forwarded to Azure)
                 max_completion_tokens: Alias for max_tokens (gpt-5.x naming)
+                reasoning: How long this call reasons ("low", "medium", "high");
+                    overrides the model's declared LLM_MODEL_REASONING_LEVELS entry
 
         Returns:
             {
@@ -679,6 +732,14 @@ class UnifiedLLMClient:
                 budget_account.release(reservation_id)
             raise
 
+        if temperature is None:
+            configured = self.config.get("llm_temperature")
+            # Whether anyone set one: a provider that refuses sampling parameters is sent none
+            # unless it was asked for (Claude, below).
+            kwargs.setdefault("temperature_set", configured is not None)
+            temperature = 0.7 if configured is None else float(configured)
+        else:
+            kwargs.setdefault("temperature_set", True)
         try:
             # Acquire concurrency slot before dispatching to any provider.
             # _semaphore is None when LLM_MAX_CONCURRENT=0 (unlimited).
@@ -822,10 +883,27 @@ class UnifiedLLMClient:
                 "GEMINI_API_KEY, or LLM_ENDPOINT for vLLM); `jarviscore check` "
                 "shows what is set."
             )
-        raise RuntimeError(
+        # The provider's own error is the cause, so callers can tell an outage (retry later)
+        # from a request the provider refused. An outage is a resumable interruption.
+        message = (
             f"All LLM providers failed. Last error: {last_error}\n"
             f"Tried: {[p.value for p in self.provider_order]}"
         )
+        if is_provider_outage(last_error):
+            raise ProviderUnavailable(message) from last_error
+        raise RuntimeError(message) from last_error
+
+    def _google_http_options(self):
+        """The call timeout for the google-genai clients, which wait without limit by default.
+
+        A request the provider or the network stalls then ends as a timeout, which is an
+        outage the work resumes from, instead of holding a turn for as long as the
+        connection stays half-open.
+        """
+        from google.genai import types
+
+        # google-genai counts the timeout in milliseconds.
+        return types.HttpOptions(timeout=int(float(self.config.get("llm_timeout", 120)) * 1000))
 
     @staticmethod
     def _is_rate_limit(error: BaseException) -> bool:
@@ -870,6 +948,8 @@ class UnifiedLLMClient:
         # Explicit contract: the server alone selects the model. Anything but
         # the alias is a caller error and must fail, not be silently dropped.
         model = kwargs.pop("model", None)
+        # Its options travel as JSON: this client's bookkeeping is not the server's.
+        kwargs.pop("temperature_set", None)
         if model not in (None, PROMO_MODEL):
             raise ValueError(
                 f"Promotional access cannot request model {model!r}; the server "
@@ -1038,6 +1118,8 @@ class UnifiedLLMClient:
         tools = kwargs.pop('tools', None)
         tool_choice = kwargs.pop('tool_choice', None)
         parallel_tool_calls = kwargs.pop('parallel_tool_calls', None)
+        requested_reasoning = kwargs.pop('reasoning', None)
+        kwargs.pop('temperature_set', None)
 
         logger.debug("_call_azure: deployment=%s, response_format=%s", deployment, response_format)
 
@@ -1068,6 +1150,12 @@ class UnifiedLLMClient:
                 call_kwargs["tool_choice"] = tool_choice
             if parallel_tool_calls is not None:
                 call_kwargs["parallel_tool_calls"] = parallel_tool_calls
+            # How long this model reasons is declared for it; undeclared, it decides. It is
+            # sent as the standard reasoning effort, which the endpoint (Azure, or a gateway
+            # fronting other providers) turns into the provider's own setting.
+            level = self._reasoning_level(deployment, requested_reasoning)
+            if level:
+                call_kwargs["reasoning_effort"] = level
 
             # chat.completions returns 400 "The requested operation is unsupported" for these.
             is_responses_only = _responses_only(deployment)
@@ -1087,6 +1175,8 @@ class UnifiedLLMClient:
                         resp_kwargs["tool_choice"] = tool_choice
                     if parallel_tool_calls is not None:
                         resp_kwargs["parallel_tool_calls"] = parallel_tool_calls
+                    if level:
+                        resp_kwargs["reasoning"] = {"effort": level}
                     response = await self.azure_client.responses.create(**resp_kwargs)
                 else:
                     response = await self.azure_client.chat.completions.create(**call_kwargs)
@@ -1260,6 +1350,10 @@ class UnifiedLLMClient:
                 "max_output_tokens": max_tokens,
             },
         }
+        level = self._reasoning_level(model_name, kwargs.pop("reasoning", None))
+        if level:
+            # The call's level, else the model's declared one; undeclared, the model decides.
+            gen_kwargs["config"]["thinking_config"] = {"thinking_level": level.upper()}
         tools = kwargs.get('tools', None)
         if messages is not None and native_tools.is_openai_tools(tools):
             from google.genai import types
@@ -1275,6 +1369,7 @@ class UnifiedLLMClient:
         elif tools:
             gen_kwargs["config"]["tools"] = self._normalize_tools_for_gemini(tools)
 
+        kwargs.pop("temperature_set", None)
         response = await client.aio.models.generate_content(**gen_kwargs)
         duration = time.time() - start_time
 
@@ -1418,6 +1513,8 @@ class UnifiedLLMClient:
         tools = kwargs.pop('tools', None)
         tool_choice = kwargs.pop('tool_choice', None)
         parallel_tool_calls = kwargs.pop('parallel_tool_calls', None)
+        requested_reasoning = kwargs.pop('reasoning', None)
+        temperature_set = kwargs.pop('temperature_set', True)
         system_msg, conv_messages = native_tools.anthropic_messages(messages)
 
         model = kwargs.pop('model', None) or self.config.get('claude_model', 'claude-sonnet-4')
@@ -1427,7 +1524,6 @@ class UnifiedLLMClient:
         request_kwargs = {
             "model": model,
             "max_tokens": max_tokens,
-            "temperature": temperature,
             "messages": conv_messages
         }
         if tools:
@@ -1435,6 +1531,16 @@ class UnifiedLLMClient:
             request_kwargs["tool_choice"] = native_tools.anthropic_tool_choice(
                 tool_choice, parallel_tool_calls
             )
+
+        # Current Claude models refuse sampling parameters: a temperature is sent only when
+        # the call or LLM_TEMPERATURE set one.
+        if temperature_set:
+            request_kwargs["temperature"] = temperature
+
+        # Claude's depth of thought is its effort.
+        level = self._reasoning_level(model, requested_reasoning)
+        if level:
+            request_kwargs["output_config"] = {"effort": level}
 
         # Only add system if it exists (Claude API requires it to be string or not present)
         if system_msg:
