@@ -37,9 +37,10 @@ import socket
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from jarviscore.config.paths import runtime_path
 
@@ -231,7 +232,10 @@ class BashExecutor:
             if str(key) in allowed_environment and str(value)
         }
 
-    def __call__(self, command: str, cwd: Optional[str] = None) -> Dict[str, Any]:
+    def __call__(
+        self, command: str, cwd: Optional[str] = None,
+        *, protected_paths: Sequence[Path] = (),
+    ) -> Dict[str, Any]:
         """
         Execute a shell command. Synchronous — run from thread pool inside sandbox.
 
@@ -242,16 +246,24 @@ class BashExecutor:
         Returns:
             {"success": bool, "stdout": str, "stderr": str, "returncode": int}
         """
+        command_prefix = None
         if not self.allow_unsafe_local_execution:
+            from jarviscore.execution.isolation import confinement_prefix
+
+            command_prefix = confinement_prefix(self.workspace, protected_paths)
+        if not self.allow_unsafe_local_execution and command_prefix is None:
             raise BashPermissionError(
                 "Local process execution is disabled because cwd and command allow-lists "
                 "do not isolate the host filesystem or network. Configure a remote/container "
                 "sandbox, or explicitly set allow_unsafe_local_execution=True only for "
                 "trusted code."
             )
-        return self._run(command, cwd)
+        return self._run(command, cwd, command_prefix=command_prefix)
 
-    def _run(self, command: str, cwd: Optional[str] = None) -> Dict[str, Any]:
+    def _run(
+        self, command: str, cwd: Optional[str] = None,
+        *, command_prefix: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
         # Security: check against deny patterns first
         for pattern in _BASH_DENY_PATTERNS:
             if re.search(pattern, command, re.IGNORECASE):
@@ -318,24 +330,27 @@ class BashExecutor:
             work_dir.mkdir(parents=True, exist_ok=True)
 
         if os.environ.get("JARVISCORE_SANDBOX_CHILD") == "1":
-            return self._spawn(command, work_dir)
+            return self._spawn(command, work_dir, command_prefix=command_prefix)
         from jarviscore.control.effects import Effect, EffectDenied, content_digest, mediated
 
         effect = Effect(
             "process", "run",
             target=" ".join(os.path.basename(shell_tokens[index]) for index in command_indexes),
             origin="model",
-            attributes={"confined": False, **content_digest(command)},
+            attributes={"confined": command_prefix is not None, **content_digest(command)},
         )
         try:
             with mediated(effect) as mediation:
-                result = self._spawn(command, work_dir)
+                result = self._spawn(command, work_dir, command_prefix=command_prefix)
                 mediation.done(ok=bool(result.get("success")), returncode=result.get("returncode"))
                 return result
         except EffectDenied as exc:
             raise BashPermissionError(str(exc)) from exc
 
-    def _spawn(self, command: str, work_dir: Path) -> Dict[str, Any]:
+    def _spawn(
+        self, command: str, work_dir: Path,
+        *, command_prefix: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
         try:
             command_dirs = {
                 str(Path(found).parent)
@@ -357,8 +372,8 @@ class BashExecutor:
                 if name.endswith(("_HOME", "_DIR", "CACHE")):
                     Path(value).expanduser().mkdir(parents=True, exist_ok=True)
             proc = subprocess.Popen(
-                command,
-                shell=True,
+                [*command_prefix, "/bin/sh", "-c", command] if command_prefix is not None else command,
+                shell=command_prefix is None,
                 cwd=str(work_dir),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -434,7 +449,7 @@ class GitHelper:
         pr_info = git.describe_pr("Fix broken meta tags", "Updates 3 pages to match brand standards")
     """
 
-    def __init__(self, bash: BashExecutor, workspace_dir: Path):
+    def __init__(self, bash: Callable[[str], Dict[str, Any]], workspace_dir: Path):
         self._bash = bash
         self.workspace = workspace_dir
 
@@ -802,7 +817,7 @@ class CoderSandbox:
                 "stderr": f"Workspace directory not found: {cwd}",
                 "returncode": -1,
             }
-        result = self._bash(command, cwd=str(target))
+        result = self._bash(command, cwd=str(target), protected_paths=self.protected_paths)
         for output_field in ("stdout", "stderr"):
             value = str(result.get(output_field) or "")
             if len(value) > 100_000:
@@ -1100,6 +1115,13 @@ class CoderSandbox:
                         if self.browser_proxy is None:
                             raise RuntimeError("No browser page is attached to this code.")
                         result = await self.browser_proxy.handle(request["payload"])
+                    elif request["operation"] == "workspace_run":
+                        payload = request["payload"]
+                        result = await asyncio.to_thread(
+                            self.run_workspace,
+                            payload["command"],
+                            cwd="." if payload["cwd"] is None else payload["cwd"],
+                        )
                     elif request["operation"] == "nexus_call":
                         payload = request["payload"]
                         method = str(payload.get("method") or "GET").upper()
@@ -1454,12 +1476,57 @@ class CoderSandbox:
     })
 
     def _snapshot_output(self) -> Dict[str, float]:
-        """Modification times under output_dir, to tell apart what a run produced."""
+        """Modification times of the files inside the output root (links included, never
+        followed: collecting refuses them and says so)."""
+        import stat
+
         snapshot = {}
-        for path in self.output_dir.rglob("*"):
-            if path.is_file():
-                snapshot[str(path)] = path.stat().st_mtime_ns
+        try:
+            self.output_dir.absolute().relative_to(self.workspace.absolute())
+            self.output_dir.resolve().relative_to(self.workspace.resolve())
+            if self.output_dir.is_symlink():
+                logger.warning("Output directory %s is a link; nothing in it is collected", self.output_dir)
+                return snapshot
+            for path in self.output_dir.rglob("*"):
+                info = path.lstat()
+                if not stat.S_ISDIR(info.st_mode):
+                    snapshot[str(path)] = info.st_mtime_ns
+        except (OSError, ValueError) as exc:
+            logger.warning("Could not list the output directory %s: %s", self.output_dir, exc)
         return snapshot
+
+    def _read_artifact(self, path: Path) -> bytes:
+        with self._open_artifact(path) as artifact:
+            return artifact.read()
+
+    @contextmanager
+    def _open_artifact(self, path: Path):
+        """Open through no-follow directory descriptors, not a model-controlled link."""
+        import stat
+
+        path.absolute().relative_to(self.output_dir.absolute())
+        relative = path.absolute().relative_to(self.workspace.absolute())
+        if not relative.parts or any(part in (".", "..") for part in relative.parts):
+            raise ValueError("Artifact path escapes its output workspace")
+        if not hasattr(os, "O_NOFOLLOW") or os.open not in os.supports_dir_fd:
+            raise OSError("Safe artifact reads are unavailable on this platform")
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        descriptors = [os.open(self.workspace.absolute(), directory_flags)]
+        try:
+            for part in relative.parts[:-1]:
+                descriptors.append(os.open(part, directory_flags, dir_fd=descriptors[-1]))
+            descriptor = os.open(
+                relative.parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=descriptors[-1],
+            )
+            with os.fdopen(descriptor, "rb") as artifact:
+                info = os.fstat(artifact.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError("Artifacts must be regular files without links")
+                yield artifact
+        finally:
+            for descriptor in reversed(descriptors):
+                os.close(descriptor)
 
     async def _collect_artifacts(
         self, cr: "CoderResult", before: Dict[str, float], context: Optional[Dict] = None,
@@ -1479,17 +1546,29 @@ class CoderSandbox:
 
         for path in sorted(produced):
             local = Path(path)
+            try:
+                with self._open_artifact(local) as artifact:
+                    size = os.fstat(artifact.fileno()).st_size
+                    payload = artifact.read() if self.blob_storage is not None else None
+            except (OSError, ValueError) as exc:
+                # Refused (a link, a hard link, a path outside the workspace, or a platform
+                # without safe reads): reported with the reason, never read and never hidden.
+                cr.artifacts.append({
+                    "name": str(local.relative_to(self.output_dir)) if local.is_relative_to(self.output_dir) else local.name,
+                    "path": str(local), "bytes": None, "key": None,
+                    "error": f"Not collected: {exc}",
+                })
+                continue
             record: Dict[str, Any] = {
                 "name": str(local.relative_to(self.output_dir)),
                 "path": str(local),
-                "bytes": local.stat().st_size,
+                "bytes": size,
                 "key": None,
             }
             if self.blob_storage is not None:
                 from jarviscore.control.effects import Effect, EffectDenied, content_digest, mediated
 
                 key = f"{self.artifact_prefix}/{record['name']}"
-                payload = local.read_bytes()
                 try:
                     with mediated(
                         Effect("artifact", "publish", target=key, origin=origin, attributes=content_digest(payload)),

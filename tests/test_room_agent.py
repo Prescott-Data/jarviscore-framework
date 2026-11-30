@@ -190,6 +190,23 @@ class TestTheAgent:
         assert "ask_agents" in tools
         assert not {"ask_peer", "ask_capability", "broadcast_update", "list_peers"} & set(tools)
 
+    def test_it_still_cannot_when_the_mesh_attaches_its_peers_again(self):
+        """The Mesh re-attaches its tools to every sub-agent whenever its members change
+        (another session's work scaled a pool). Live, that handed the room agent ask_peer
+        back: it asked a reviewer directly, out of the room, and the person got no reply."""
+        from types import SimpleNamespace
+
+        from jarviscore.room.agent import ROOM_ROLE, RoomKernel
+
+        names = ["ask_peer", "ask_capability", "broadcast_update", "list_peers"]
+        kernel = RoomKernel(llm_client=None, room_agent=RoomAgent())
+        peers = SimpleNamespace(as_tool=lambda: SimpleNamespace(
+            tool_names=names,
+            schema=[{"name": n, "description": n, "parameters": {}} for n in names]))
+        kernel._subagent_cache[ROOM_ROLE] = kernel._create_subagent(ROOM_ROLE, "desk")
+        kernel.attach_mesh_capabilities(peers=peers, mailbox=None)
+        assert not set(names) & set(kernel._subagent_cache[ROOM_ROLE]._tools)
+
     async def test_converse_needs_an_authenticated_person(self, room):
         with pytest.raises(TypeError, match="Person who spoke"):
             await RoomAgent().converse(room, "alice", "ship it")
