@@ -31,6 +31,31 @@ All notable changes to JarvisCore Framework are documented here. This project fo
 
 ---
 
+## Unreleased
+
+### Changed
+
+- **Breaking:** `google_calendar_list_events` requires `time_min` and `time_max` (full
+  times with their UTC offset; with none, Google answered with the oldest events) and
+  returns `{success, data, error}`. The events, `count` and `next_page_token` are under
+  `data`; each event's guests are `guests` (`email`, `name`, `response`, `optional`,
+  `comment`) in place of `attendees`, `html_link` in place of `htmlLink`, and `organizer`
+  is an address. `created` and `updated` are no longer returned. It takes `query` and
+  `page_token`; `max_results` is 1 to 50 (default 25).
+- **Breaking:** `google_calendar_delete_event` requires the event's `title` with its id,
+  reads the event first, refuses an event someone else organises, cancels one occurrence
+  or the whole series (`whole_series`), and returns `{success, data, error}`.
+
+### Added
+
+- `google_calendar_list_calendars`, `google_calendar_find_free_time` (free/busy inside
+  working hours), `google_calendar_update_event` (changes only what is passed) and
+  `google_calendar_respond_to_event` (accept, decline, maybe, with a note). Whether guests
+  or the organiser are emailed is the caller's choice on each write (`notify_guests`,
+  `notify_organizer`, default true).
+
+---
+
 ## 3.1.0 <span class="changelog-date">2026-11-29</span>
 
 <div class="changelog-meta" markdown>
