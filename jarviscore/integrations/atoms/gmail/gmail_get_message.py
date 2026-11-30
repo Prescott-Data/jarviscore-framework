@@ -5,7 +5,8 @@ async def gmail_get_message(message_id: str) -> dict:
     message (a message with an attachment nests its text one level down). A message
     sent as HTML only is returned as the text of its HTML. `links` are the web
     addresses in the HTML part with the words they are under, which the plain part
-    of many messages leaves out. Official:
+    of many messages leaves out: the first 100, with `links_total` counting them all.
+    A link's words longer than 200 characters end in an ellipsis. Official:
     https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/get
     """
     import base64
@@ -53,7 +54,10 @@ async def gmail_get_message(message_id: str) -> dict:
                 self.out.append('\n' if tag != 'td' else ' ')
             if tag == 'a' and self.href:
                 if self.href.startswith(('http://', 'https://', 'mailto:')):
-                    self.links.append({'text': ' '.join(' '.join(self.words).split())[:200], 'url': self.href})
+                    words = ' '.join(' '.join(self.words).split())
+                    if len(words) > 200:
+                        words = words[:199] + '\u2026'
+                    self.links.append({'text': words, 'url': self.href})
                 self.href = None
 
         def handle_data(self, text):
@@ -78,4 +82,4 @@ async def gmail_get_message(message_id: str) -> dict:
             links.append(link)
     return {'success': True, 'id': message_id, 'subject': headers.get('Subject'), 'from': headers.get('From'),
             'to': headers.get('To'), 'date': headers.get('Date'), 'body': body, 'links': links[:100],
-            'attachments': attachments}
+            'links_total': len(links), 'attachments': attachments}

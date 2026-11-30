@@ -714,3 +714,13 @@ class TestGmailGetMessage:
         assert out["links"] == [
             {"text": "Open meeting notes", "url": "https://docs.google.com/document/d/1"}]
         assert out["attachments"] == ["notes.pdf"]
+
+    async def test_a_capped_link_list_says_how_many_there_were(self):
+        """The list stops at 100 links and long link words are cut; neither is silent."""
+        html = "".join(f"<a href='https://example.com/{i}'>link {i}</a>" for i in range(150))
+        html += "<a href='https://example.com/long'>" + "word " * 100 + "</a>"
+        out = await self.read({"headers": [], "mimeType": "text/html", "body": {"data": self.b64(html)}})
+        assert len(out["links"]) == 100 and out["links_total"] == 151
+        long = (await self.read({"headers": [], "mimeType": "text/html", "body": {"data": self.b64(
+            "<a href='https://example.com/long'>" + "word " * 100 + "</a>")}}))["links"][0]["text"]
+        assert len(long) == 200 and long.endswith("\u2026")
