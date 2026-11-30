@@ -226,9 +226,15 @@ _UNPRICED_WARNED: set = set()
 
 def _call_cost(
     model: str, input_tokens: int, output_tokens: int, cached_tokens: int = 0,
-    default: Optional[Dict[str, float]] = None,
+    default: Optional[Dict[str, float]] = None, cache_written_tokens: int = 0,
 ) -> Tuple[float, str]:
-    """A call's cost in USD and where its price came from: declared, builtin or default."""
+    """A call's cost in USD and where its price came from: declared, builtin or default.
+
+    ``cached_tokens`` are input tokens served from the provider's cache, counted within
+    ``input_tokens``. ``cache_written_tokens`` are input tokens a provider charged extra to
+    store (Anthropic: 1.25x the input price, or the price's ``cache_write``), counted beside
+    ``input_tokens``, not within them.
+    """
     from jarviscore.config import settings
 
     declared = (getattr(settings, "llm_prices", None) or {}).get(model)
@@ -250,6 +256,8 @@ def _call_cost(
     cost = (
         (int(input_tokens or 0) - cached) * pricing["input"]
         + cached * cached_rate
+        + max(int(cache_written_tokens or 0), 0)
+        * pricing.get("cache_write", pricing["input"] * 1.25)
         + int(output_tokens or 0) * pricing["output"]
     ) / 1_000_000
     return cost, source
@@ -1528,6 +1536,13 @@ class UnifiedLLMClient:
         }
         if tools:
             request_kwargs["tools"] = native_tools.anthropic_tools(tools)
+            # A request that offers tools is one turn of a loop whose next request repeats
+            # its tools and system prompt. Anthropic caches only where asked: marked, they
+            # are read at the cached price from the second turn on.
+            if self.config.get("claude_prompt_cache", True):
+                system_msg, request_kwargs["tools"] = native_tools.anthropic_cache_points(
+                    system_msg, request_kwargs["tools"],
+                )
             request_kwargs["tool_choice"] = native_tools.anthropic_tool_choice(
                 tool_choice, parallel_tool_calls
             )
@@ -1557,12 +1572,16 @@ class UnifiedLLMClient:
             if getattr(block, "text", None)
         )
 
-        # Calculate cost; Claude's input_tokens excludes cache reads, which bill at the cached rate.
+        # Calculate cost. Claude's input_tokens leaves out what was read from the cache (billed
+        # at the cached rate) and what was written to it (billed above the input rate); the
+        # input reported is all three, as other providers report it.
         cache_reads = getattr(response.usage, "cache_read_input_tokens", 0) or 0
+        cache_writes = getattr(response.usage, "cache_creation_input_tokens", 0) or 0
         cost, price_source = _call_cost(
             model, response.usage.input_tokens + cache_reads,
-            response.usage.output_tokens, cache_reads,
+            response.usage.output_tokens, cache_reads, cache_written_tokens=cache_writes,
         )
+        tokens_in = response.usage.input_tokens + cache_reads + cache_writes
 
         return {
             "content": content,
@@ -1576,9 +1595,9 @@ class UnifiedLLMClient:
             ),
             "tool_calls": native_tools.anthropic_calls(response.content),
             "tokens": {
-                "input": response.usage.input_tokens,
+                "input": tokens_in,
                 "output": response.usage.output_tokens,
-                "total": response.usage.input_tokens + response.usage.output_tokens
+                "total": tokens_in + response.usage.output_tokens
             },
             "cost_usd": cost,
             "model": model,

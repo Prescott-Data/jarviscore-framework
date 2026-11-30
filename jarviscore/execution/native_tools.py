@@ -126,6 +126,28 @@ def anthropic_tools(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     ]
 
 
+_EPHEMERAL = {"type": "ephemeral"}
+
+
+def anthropic_cache_points(
+    system: Optional[str], tools: List[Dict[str, Any]],
+) -> Tuple[Any, List[Dict[str, Any]]]:
+    """Mark the end of the part of a tool loop's request that every turn repeats, so
+    Anthropic serves it from its prompt cache (it caches only where a request asks it to).
+
+    The tools come first and the system prompt after them; both are the same on every turn,
+    so one mark at the end of the system prompt covers them (at the last tool when there is
+    no system prompt). The inputs are not changed; marked copies are returned as
+    (system, tools).
+    """
+    tools = list(tools)
+    if system:
+        return [{"type": "text", "text": system, "cache_control": dict(_EPHEMERAL)}], tools
+    if tools:
+        tools[-1] = {**tools[-1], "cache_control": dict(_EPHEMERAL)}
+    return system, tools
+
+
 def anthropic_tool_choice(tool_choice: Any, parallel_tool_calls: Optional[bool]) -> Dict[str, Any]:
     choice = {"required": "any", "auto": "auto", "none": "none"}.get(tool_choice, "auto")
     selected: Dict[str, Any] = {"type": choice}

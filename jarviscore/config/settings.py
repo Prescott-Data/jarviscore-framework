@@ -161,6 +161,10 @@ class Settings(BaseSettings):
     claude_api_key: Optional[str] = None
     claude_endpoint: Optional[str] = None
     claude_model: str = "claude-sonnet-4"
+    # Ask Anthropic to cache the tools and system prompt of a tool loop's request, which
+    # every turn repeats; it caches only where asked. A cached read is billed at a fraction
+    # of the input price, a write a quarter above it. Requests without tools are not marked.
+    claude_prompt_cache: bool = True
     anthropic_api_key: Optional[str] = None  # Alias for claude_api_key
 
     # Azure OpenAI
