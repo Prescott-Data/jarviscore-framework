@@ -81,7 +81,10 @@ class Settings(BaseSettings):
     # Open the primary provider's connection while an agent starts, so its
     # first call does not pay the handshake.
     llm_prewarm: bool = True
-    llm_temperature: float = 0.7
+    # Sampling temperature for calls that name none. Unset by default: providers that take
+    # sampling parameters are sent 0.7, and a Claude model is sent none (current ones refuse
+    # them). Set it to send this value to every provider that takes one.
+    llm_temperature: Optional[float] = None
     # Output cap when a caller passes none. Reasoning deployments bill hidden
     # reasoning against it, so a low cap returns empty or truncated completions.
     llm_default_max_tokens: int = 4000
@@ -133,6 +136,12 @@ class Settings(BaseSettings):
     # LLM_MODEL_TOOL_CHOICE='{"claude-opus-5-5": "auto"}'. A required tool choice is then
     # sent as auto. An undeclared model is sent what the call asks for.
     llm_model_tool_choice: Dict[str, str] = Field(default_factory=dict)
+    # Whether a model takes sampling parameters (temperature), per model or deployment name:
+    # false for one that refuses them (Claude Opus 4.7 and later, the 5 family, Fable and
+    # Mythos answer a temperature with a 400), e.g. LLM_MODEL_SAMPLING='{"claude-opus-5-5":
+    # false}'. Such a model is sent no temperature, even when the call names one (the mesh
+    # planner and the classifier ask for 0). An undeclared model is sent what the call asks.
+    llm_model_sampling: Dict[str, bool] = Field(default_factory=dict)
     # Price per 1M tokens for models the built-in table lacks, or to override it, e.g.
     # LLM_PRICES='{"gpt-5.6-luna": {"input": 1.25, "output": 10.0, "cached": 0.125}}'.
     llm_prices: Dict[str, Dict[str, float]] = Field(default_factory=dict)

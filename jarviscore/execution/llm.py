@@ -600,6 +600,12 @@ class UnifiedLLMClient:
         level = requested or declared[model or ""]
         return str(level).lower() if level else None
 
+    def _takes_sampling(self, model: Optional[str]) -> bool:
+        """Whether this model may be sent a temperature: not when LLM_MODEL_SAMPLING declares
+        it false (a model that refuses sampling parameters); an undeclared model may."""
+        declared = self.config.get("llm_model_sampling") or {}
+        return declared.get(model or "", True) is not False
+
     def _takes_forced_tool_use(self, model: Optional[str]) -> bool:
         """Whether this model may be asked to call a tool (required tool choice).
 
@@ -1556,8 +1562,9 @@ class UnifiedLLMClient:
             )
 
         # Current Claude models refuse sampling parameters: a temperature is sent only when
-        # the call or LLM_TEMPERATURE set one.
-        if temperature_set:
+        # the call or LLM_TEMPERATURE set one, and never to a model declared not to take one
+        # (LLM_MODEL_SAMPLING), since framework calls name one of their own.
+        if temperature_set and self._takes_sampling(model):
             request_kwargs["temperature"] = temperature
 
         # Claude's depth of thought is its effort.
