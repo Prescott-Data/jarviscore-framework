@@ -1,5 +1,6 @@
 """Confinement is what lets model-written code run: it must actually confine."""
 
+import json
 import sys
 from pathlib import Path
 
@@ -49,6 +50,65 @@ async def test_confined_code_runs_without_the_opt_in_but_cannot_escape(tmp_path)
     assert result["data"]["outside_read"] != "allowed"
     assert result["data"]["network"] != "allowed"
     assert result["data"]["registry_write"] != "allowed"
+    assert (registry / "atom.py").read_text() == "original"
+
+
+@confined_host
+def test_workspace_commands_use_the_same_confinement_and_protected_paths(tmp_path):
+    secret = tmp_path / "outside.env"
+    secret.write_text("TEST_ONLY=outside-workspace")
+    workspace = tmp_path / "run"
+    registry = workspace / "logs" / "function_registry"
+    registry.mkdir(parents=True)
+    (registry / "atom.py").write_text("original")
+    sandbox = create_coder_sandbox(workspace_dir=workspace)
+    sandbox.protected_paths = (workspace / "logs",)
+    (workspace / "probe.py").write_text(
+        probe(secret) + "\nimport asyncio, json\nprint(json.dumps(asyncio.run(main())))\n"
+    )
+
+    result = sandbox.run_workspace("python probe.py")
+
+    assert result["success"], result
+    data = json.loads(result["stdout"])
+    assert data["workspace_write"] == "kept"
+    assert data["outside_read"] == "PermissionError"
+    assert data["network"] == "PermissionError"
+    assert data["registry_write"] == "PermissionError"
+    assert (registry / "atom.py").read_text() == "original"
+
+
+@confined_host
+@pytest.mark.asyncio
+async def test_confined_generated_code_can_run_workspace_commands(tmp_path):
+    secret = tmp_path / "outside.env"
+    secret.write_text("TEST_ONLY=outside-workspace")
+    sandbox = create_coder_sandbox(workspace_dir=tmp_path / "workspace")
+    registry = sandbox.workspace / "logs" / "function_registry"
+    registry.mkdir(parents=True)
+    (registry / "atom.py").write_text("original")
+    sandbox.protected_paths = (sandbox.workspace / "logs",)
+    (sandbox.workspace / "probe.py").write_text(
+        probe(secret) + "\nimport asyncio, json\nprint(json.dumps(asyncio.run(main())))\n"
+    )
+
+    result = await sandbox.execute(
+        'result = {"data": bash("python -c \'print(7 * 6)\'")}'
+    )
+
+    assert result["status"] == "success", result
+    assert result["data"]["success"] is True, result
+    assert result["data"]["stdout"] == "42"
+
+    result = await sandbox.execute('result = {"data": bash("python probe.py")}')
+
+    assert result["status"] == "success", result
+    assert result["data"]["success"] is True, result
+    data = json.loads(result["data"]["stdout"])
+    assert data["workspace_write"] == "kept"
+    assert data["outside_read"] == "PermissionError"
+    assert data["network"] == "PermissionError"
+    assert data["registry_write"] == "PermissionError"
     assert (registry / "atom.py").read_text() == "original"
 
 

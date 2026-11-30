@@ -235,3 +235,38 @@ class TestWarmingNeverFailsAStart:
         # Nothing of a closed client is left pending, on any supported Python.
         assert llm._warm_task.done()
         llm.azure_client.close.assert_called_once()
+
+
+class TestGoogleClientsTimeOut:
+    """LLM_TIMEOUT bounds a Gemini or Vertex AI call like every other provider's.
+
+    Without it the google-genai client waits for a response with no limit: a request the
+    provider or the network stalled held an agent's turn for 15 minutes, with nothing to
+    retry and nothing to report.
+    """
+
+    def test_gemini_and_vertex_clients_carry_the_configured_timeout(self, monkeypatch):
+        built = []
+
+        def client(**kwargs):
+            built.append(kwargs)
+            return MagicMock()
+
+        monkeypatch.setattr(llm_module.genai, "Client", client)
+        llm = UnifiedLLMClient({
+            "promo_token": None, "azure_api_key": None, "claude_api_key": None,
+            "llm_endpoint": None, "vllm_endpoint": None,
+            "gemini_api_key": "k",
+            "vertex_ai_enabled": True, "vertex_ai_project": "p",
+            "llm_timeout": 90, "llm_keepalive_seconds": 0,
+        })
+        assert llm.gemini_client is not None and llm.vertex_ai_client is not None
+        assert len(built) == 2
+        for kwargs in built:
+            # google-genai counts the timeout in milliseconds.
+            assert kwargs["http_options"].timeout == 90_000
+
+    def test_a_timed_out_call_is_an_outage_the_work_resumes_from(self):
+        from jarviscore.orchestration.budget import is_provider_outage
+
+        assert is_provider_outage(asyncio.TimeoutError())

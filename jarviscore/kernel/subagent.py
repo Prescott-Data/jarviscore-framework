@@ -107,31 +107,21 @@ _THOUGHT_PATTERN = re.compile(r"^THOUGHT:\s*(.+?)(?=\n(?:TOOL|DONE|RESULT|THOUGH
 _NOTE_PATTERN = re.compile(r"^NOTE:\s*(.+?)(?=\n(?:NOTE|THOUGHT|TOOL|PARAMS|DONE|RESULT):|\Z)", re.MULTILINE | re.DOTALL)
 
 # ── Observation channel integrity (issue #57) ─────────────────────────────
-# The agent sees every tool result whole. Results of earlier turns stay
-# readable through read_turn_result for the lifetime of the step, across epochs.
-# Whole results of the last N tool turns are kept; older turns are released
-# whole, never cut, when the window or the total-size budget is exceeded.
-_TURN_RESULT_WINDOW = int(os.getenv("SUBAGENT_TURN_RESULT_WINDOW", "10"))
-# Exchanges the agent sees each turn, at least, and carries into a continued step.
-_CONVERSATION_WINDOW = 10
-# Older exchanges leave view this many at a time: the conversation's start then stays
-# put between slides, so each prompt repeats the one before and is served from cache.
-_WINDOW_SLIDE = 5
+# The agent sees every tool result whole, and everything it has done in a step stays in
+# its view for as long as the model's context holds it (``BaseSubAgent._view_budget``):
+# nothing is cut, and nothing in view is swapped for a pointer. Results stay readable
+# through read_turn_result for the lifetime of the step, across epochs, within a total size.
 _TURN_RESULT_BUDGET = int(os.getenv("SUBAGENT_TURN_RESULT_BUDGET", "2000000"))
-# Characters of earlier tool results each prompt carries whole; the newest is always whole.
-_THREAD_RESULT_BUDGET = int(os.getenv("SUBAGENT_THREAD_RESULT_BUDGET", "120000"))
 # read_turn_result pages are shown whole, so each page is sized to fit the agent's view.
 _READ_PAGE_LIMIT = int(os.getenv("SUBAGENT_READ_PAGE_LIMIT", "20000"))
 
 
 def _retain_turn_result(internal_variables: Dict[str, Any], turn: int, text: str) -> None:
-    """Keep this turn's result whole; release older turns whole, recording why."""
+    """Keep this call's result whole; release the oldest whole, recording why, only when
+    what is kept would pass the total size."""
     ring = internal_variables.setdefault("_turn_results", {})
     released = internal_variables.setdefault("_released_turn_results", {})
     ring[str(turn)] = text
-    for stale in sorted(ring, key=int)[:-_TURN_RESULT_WINDOW]:
-        del ring[stale]
-        released[stale] = f"only the last {_TURN_RESULT_WINDOW} tool turns are kept"
     while len(ring) > 1 and sum(len(value) for value in ring.values()) > _TURN_RESULT_BUDGET:
         oldest = min(ring, key=int)
         del ring[oldest]
@@ -141,11 +131,63 @@ def _retain_turn_result(internal_variables: Dict[str, Any], turn: int, text: str
         )
 
 
-def _checkpoint(state: KernelState, conversation_history: list) -> str:
-    """The step state with the agent's recent exchanges; images stay as their receipts."""
+def _turn_starts(conversation_history: list) -> List[int]:
+    """Where each of the agent's turns begins. A reply's parallel calls are one turn, and a
+    kept part of the history never begins part-way through one: Gemini signs only a turn's
+    first call and refuses its others sent back alone."""
+    return [
+        index for index, entry in enumerate(conversation_history)
+        if index == 0 or not entry.get("native_turn")
+        or entry["native_turn"] != conversation_history[index - 1].get("native_turn")
+    ]
+
+
+_count_tokens = None
+
+
+def _entry_tokens(entry: Dict[str, Any]) -> int:
+    """What one exchange costs in the prompt, counted once and kept with it."""
+    if "tokens" not in entry:
+        global _count_tokens
+        if _count_tokens is None:
+            from jarviscore.context.context_manager import ContextManager
+
+            _count_tokens = ContextManager().count_tokens
+        call = entry.get("tool_call") or {}
+        entry["tokens"] = _count_tokens("\n".join(str(part) for part in (
+            entry.get("lead") or "", entry.get("assistant") or "", call.get("name") or "",
+            call.get("arguments") or "", entry.get("observation") or "",
+        ) if part))
+    return entry["tokens"]
+
+
+def _view(conversation_history: list, budget: int, start: int = 0) -> tuple:
+    """The exchanges the agent sees, and where they begin in the step's history.
+
+    Everything from ``start`` on, while it fits ``budget`` tokens: the room the model's
+    context leaves the conversation. Once it does not fit, the oldest whole turns leave
+    until half that room is free, so the view then holds still for many turns (each
+    prompt extends the one before and is served from cache) rather than sliding every
+    turn. The newest turn is always in view.
+    """
+    start = min(max(0, start), len(conversation_history))
+    sizes = [_entry_tokens(entry) for entry in conversation_history[start:]]
+    used = sum(sizes)
+    if used <= budget:
+        return start, conversation_history[start:]
+    turns = [index for index in _turn_starts(conversation_history) if index > start]
+    for index in turns:
+        used = sum(sizes[index - start:])
+        if used <= budget // 2:
+            return index, conversation_history[index:]
+    newest = turns[-1] if turns else start
+    return newest, conversation_history[newest:]
+
+
+def _checkpoint(state: KernelState, visible: list) -> str:
+    """The step state with the exchanges in the agent's view; images stay as their receipts."""
     state.conversation = [
-        {key: value for key, value in entry.items() if key != "images"}
-        for entry in conversation_history[-_CONVERSATION_WINDOW:]
+        {key: value for key, value in entry.items() if key != "images"} for entry in visible
     ]
     return state.model_dump_json()
 
@@ -195,19 +237,13 @@ def _identical_call_record(
     )
 
 
-def _in_view(conversation_history: list) -> list:
-    """The exchanges the agent sees: the last 10 at least, and up to 4 more before the next slide."""
-    excess = len(conversation_history) - _CONVERSATION_WINDOW
-    if excess <= 0:
-        return list(conversation_history)
-    return conversation_history[excess // _WINDOW_SLIDE * _WINDOW_SLIDE:]
-
-
-def _leaves_view_soon(conversation_history: list) -> bool:
-    """Whether the oldest exchanges in view are within a turn or two of leaving it."""
-    return len(conversation_history) >= _CONVERSATION_WINDOW and (
-        len(_in_view(conversation_history)) >= _CONVERSATION_WINDOW + _WINDOW_SLIDE - 3
-    )
+def _leaves_view_soon(visible: list, budget: int) -> bool:
+    """Whether another turn or two the size of the latest would push the oldest out of view."""
+    turns = _turn_starts(visible)
+    if len(turns) < 2:
+        return False
+    latest = sum(_entry_tokens(entry) for entry in visible[turns[-1]:])
+    return sum(_entry_tokens(entry) for entry in visible) + 2 * latest > budget
 
 
 def _notes_in_view(visible: list) -> frozenset:
@@ -223,31 +259,21 @@ def _notes_in_view(visible: list) -> frozenset:
     return frozenset(seen)
 
 
-def _thread_history(messages: List[Dict[str, Any]], conversation_history: list) -> None:
-    """Prior turns in view: a native turn as its tool call and result, a text turn as a pair.
+def _thread_history(messages: List[Dict[str, Any]], visible: list) -> None:
+    """The turns in view: a native turn as its tool call and result, a text turn as a pair.
 
-    A perception a later one replaced is shown as a pointer to it: the agent
-    acts on the latest view of the world, and can still read the older one. The
-    newest result is always whole; earlier ones are whole while they fit the thread
-    budget, newest first, and otherwise shown as a reference to read them whole again.
-    A turn's lead, what the runtime told the agent before it acted, precedes it,
-    so each prompt extends the one before rather than rewriting its end.
+    Every result is shown whole. A perception a later one replaced is the one exception:
+    the agent acts on the latest view of the world, so an older snapshot is shown as a
+    line saying so. A turn's lead, what the runtime told the agent before it acted,
+    precedes it, so each prompt extends the one before rather than rewriting its end.
     """
-    recent = _in_view(conversation_history)
+    recent = visible
     latest = max((i for i, entry in enumerate(recent) if entry.get("perception")), default=None)
-    shown: List[str] = [""] * len(recent)
-    carried = 0
-    for i in range(len(recent) - 1, -1, -1):
-        observation = recent[i]["observation"]
-        if recent[i].get("perception") and i != latest:
-            observation = recent[i]["superseded"]
-        elif (
-            i != len(recent) - 1 and recent[i].get("reference")
-            and carried + len(observation) > _THREAD_RESULT_BUDGET
-        ):
-            observation = recent[i]["reference"]
-        carried += len(observation)
-        shown[i] = observation
+    shown: List[str] = [
+        entry["superseded"] if entry.get("perception") and i != latest else entry["observation"]
+        for i, entry in enumerate(recent)
+    ]
+    open_turn, open_message, open_results = None, None, 0
     for hist_entry, observation in zip(recent, shown):
         if hist_entry.get("lead"):
             messages.append({"role": "user", "content": hist_entry["lead"]})
@@ -260,16 +286,35 @@ def _thread_history(messages: List[Dict[str, Any]], conversation_history: list) 
                 "content": multimodal.with_images(observation, images),
             })
             continue
-        messages.append({
+        tool_call = {
+            "id": call["id"],
+            "type": "function",
+            "function": {"name": call["name"], "arguments": call["arguments"]},
+            **({"signature": call["signature"]} if call.get("signature") else {}),
+        }
+        turn = hist_entry.get("native_turn")
+        if turn and not hist_entry.get("lead") and turn == open_turn:
+            # Another call of the same assistant turn (a parallel call): it belongs in that
+            # turn's message, before the results. Gemini signs only the turn's first call.
+            open_message["tool_calls"].append(tool_call)
+            insert = open_results
+            messages.insert(insert, {"role": "tool", "tool_call_id": call["id"],
+                                     "content": observation})
+            open_results += 1
+            if images:
+                messages.append({
+                    "role": "user",
+                    "content": multimodal.with_images(f"Images returned by {call['name']}:", images),
+                })
+            continue
+        open_message = {
             "role": "assistant",
             "content": hist_entry["assistant"] or None,
-            "tool_calls": [{
-                "id": call["id"],
-                "type": "function",
-                "function": {"name": call["name"], "arguments": call["arguments"]},
-                **({"signature": call["signature"]} if call.get("signature") else {}),
-            }],
-        })
+            "tool_calls": [tool_call],
+        }
+        messages.append(open_message)
+        open_turn = turn
+        open_results = len(messages) + 1
         messages.append({
             "role": "tool",
             "tool_call_id": call["id"],
@@ -312,6 +357,24 @@ _WORKFLOW_CONTEXT_KEYS = (
 )
 _INVALID_FUNCTION_CHARS = re.compile(r"[^a-zA-Z0-9_-]")
 _JSON_SCALARS = {str: "string", bool: "boolean", int: "integer", float: "number"}
+#: Settings the model-sized view retired; still set, they would quietly do nothing.
+_RETIRED_VIEW_SETTINGS = ("SUBAGENT_TURN_RESULT_WINDOW", "SUBAGENT_THREAD_RESULT_BUDGET",
+                          "SUBAGENT_TURN_RESULT_BUDGET")
+_retired_settings_noted = False
+
+
+def _note_retired_settings() -> None:
+    """Say once, out loud, that a retired view setting is set and has no effect."""
+    global _retired_settings_noted
+    if _retired_settings_noted:
+        return
+    _retired_settings_noted = True
+    still_set = [name for name in _RETIRED_VIEW_SETTINGS if os.environ.get(name)]
+    if still_set:
+        logger.warning(
+            "%s no longer apply: what an agent sees is sized from the model's context window "
+            "(LLM_MODEL_CONTEXT_WINDOWS). Remove them.", ", ".join(still_set))
+
 
 
 def _json_schema_for(annotation: Any) -> Dict[str, Any]:
@@ -323,12 +386,20 @@ def _json_schema_for(annotation: Any) -> Dict[str, Any]:
         return {"enum": values, **({"type": kinds.pop()} if len(kinds) == 1 else {})}
     if origin in (Union, types.UnionType):
         options = [arg for arg in typing.get_args(annotation) if arg is not type(None)]
-        return _json_schema_for(options[0]) if len(options) == 1 else {}
+        if len(options) == 1:
+            return _json_schema_for(options[0])
+        # Several accepted types are each named; if one cannot be described, anything goes.
+        described = [_json_schema_for(option) for option in options]
+        return {"anyOf": described} if described and all(described) else {}
     base = origin or annotation
     if base in _JSON_SCALARS:
         return {"type": _JSON_SCALARS[base]}
     if base in (list, tuple, set, frozenset):
-        return {"type": "array", "items": {}}
+        # The element type is part of the argument: a provider that needs typed schemas
+        # otherwise reads the items as objects, and the model sends empty ones.
+        elements = [arg for arg in typing.get_args(annotation) if arg is not Ellipsis]
+        return {"type": "array",
+                "items": _json_schema_for(elements[0]) if len(elements) == 1 else {}}
     if base is dict:
         return {"type": "object"}
     return {}
@@ -528,9 +599,12 @@ class ToolDefinition:
 
     def __init__(
         self, name: str, func: Callable, description: str, phase: Optional[str] = None,
-        parameters: Optional[Dict[str, Any]] = None,
+        parameters: Optional[Dict[str, Any]] = None, *,
+        digest: Optional[Callable[[Any], Optional[str]]] = None,
     ):
         self.name = name
+        # What a successful result established, in a line the agent keeps every turn.
+        self.digest = digest
         self.func = func
         self.description = description
         # A declared JSON Schema wins over the signature, which wrappers taking **kwargs hide.
@@ -640,10 +714,35 @@ class BaseSubAgent(ABC):
 
     def register_tool(
         self, name: str, func: Callable, description: str, phase: Optional[str] = None,
-        parameters: Optional[Dict[str, Any]] = None,
+        parameters: Optional[Dict[str, Any]] = None, *,
+        digest: Optional[Callable[[Any], Optional[str]]] = None,
     ) -> None:
-        """Register a tool available to this subagent."""
-        self._tools[name] = ToolDefinition(name, func, description, phase, parameters)
+        """Register a tool available to this subagent.
+
+        ``digest`` turns a successful result into the line worth keeping (an exact
+        locator and what it showed). The runtime keeps it, keyed by the call's receipt,
+        in the belief state every turn shows and every checkpoint carries, so an old
+        result need not be re-sent whole to be remembered.
+        """
+        self._tools[name] = ToolDefinition(
+            name, func, description, phase, parameters, digest=digest,
+        )
+
+    def _keep_digest(self, state: KernelState, receipt) -> None:
+        """Record what a successful call established, if its tool declares a digest."""
+        tool = self._tools.get(getattr(receipt, "tool_name", ""))
+        if tool is None or tool.digest is None or receipt.status != "success":
+            return
+        try:
+            fact = tool.digest(receipt.tool_output)
+        except Exception as exc:  # noqa: BLE001 - a digest must never fail the call it describes
+            self._log.warning("Digest for %s failed: %s", receipt.tool_name, exc)
+            return
+        if not fact:
+            return
+        # The line is the tool's own, kept whole, one per call. It is shown once the call's
+        # result has left the agent's view; while the result is in view it speaks for itself.
+        state.belief_state[receipt.receipt_id] = str(fact)
 
     async def _keep_notes(self, state: KernelState, notes) -> None:
         """Write the agent's notes to its step scratchpad and its every-turn view."""
@@ -698,9 +797,9 @@ class BaseSubAgent(ABC):
         """Read the whole output of an earlier tool call (params: turn, optional offset/length).
 
         ``turn`` is the number in the result's [Turn N] label, the last part of its
-        receipt; it names the call across the step's epochs. Results of earlier turns
-        leave the conversation as it moves on; the last few are retained whole and
-        readable here, a page at a time.
+        receipt; it names the call across the step's epochs. A result that has left
+        the conversation on a very long step is still kept whole and readable here, a
+        page at a time.
         """
         state = self._current_state
         variables = state.internal_variables if state is not None else {}
@@ -862,6 +961,7 @@ class BaseSubAgent(ABC):
                 duration_ms=round((time.monotonic() - started) * 1000), via_program=True,
             )
             receipts.append(receipt.receipt_id)
+            self._keep_digest(state, receipt)
             counts[name] = counts.get(name, 0) + 1
             self._note_result_shape(name, result)
             if trace is not None:
@@ -1004,20 +1104,35 @@ class BaseSubAgent(ABC):
         }
         declared = (context or {}).get("output_schema")
         definitions: Dict[str, Any] = {}
+        summary_description = (
+            "The complete answer the person reads, with any lists or "
+            "details they asked for. No receipt ids here."
+        )
         if hasattr(declared, "model_json_schema"):
             schema = declared.model_json_schema()
             # "#/$defs/..." references resolve from the parameters root.
             definitions = schema.pop("$defs", {})
-            result = {**schema, **result}
+            name = getattr(declared, "__name__", "deliverable")
+            # A declared deliverable is this step's answer: describing it as extra data
+            # (never the answer) contradicted the schema it must satisfy.
+            own = str(schema.get("description") or "").strip()
+            result = {**schema, "description": (
+                f"This step's deliverable, a {name}: the complete answer goes in its "
+                "fields, in the shape the schema requires. Where it reports what a tool "
+                "did, cite that call's receipt in it as tool_receipt_id."
+                # The deliverable's own description (its docstring) is kept, after this.
+                + (f" {own}" if own else "")
+            )}
+            summary_description = (
+                f"One or two sentences on what the {name} in result contains; the "
+                "answer itself goes in result. No receipt ids here."
+            )
         parameters: Dict[str, Any] = {
             "type": "object",
             "properties": {
                 "summary": {
                     "type": "string",
-                    "description": (
-                        "The complete answer the person reads, with any lists or "
-                        "details they asked for. No receipt ids here."
-                    ),
+                    "description": summary_description,
                 },
                 "result": result,
                 # No working_notes: done ends the run, so a note written here is never read.
@@ -1061,15 +1176,34 @@ class BaseSubAgent(ABC):
         # turn. A done sent alongside them was written before their results
         # existed, so it is not taken; the agent finishes once it has seen them.
         actions = [call for call in calls if call["name"] != _DONE_FUNCTION] or calls[:1]
+        # The same call written more than once in a reply is one request: it runs once.
+        asked, distinct, repeated = set(), [], {}
+        for call in actions:
+            arguments = _extract_json_object(call["arguments"]) if call["arguments"].strip() else {}
+            request = (call["name"], json.dumps(arguments, sort_keys=True, default=str)
+                       if arguments is not None else call["arguments"])
+            if request not in asked:
+                asked.add(request)
+                distinct.append(call)
+            else:
+                repeated[call["name"]] = repeated.get(call["name"], 0) + 1
+        actions = distinct
         parsed = [
             BaseSubAgent._parse_native_call(call, content if index == 0 else "", tools_by_function)
             for index, call in enumerate(actions)
         ]
+        # The reply's calls are one assistant turn; history replays them together.
+        native_turn = os.urandom(8).hex()
+        for action in parsed:
+            action["native_turn"] = native_turn
         first = parsed[0]
         if first["type"] == "tool" and len(parsed) > 1:
             first["more_calls"] = parsed[1:]
-        if len(actions) < len(calls):
+        if any(call["name"] == _DONE_FUNCTION for call in calls) and actions[0]["name"] != _DONE_FUNCTION:
             first["dropped_done"] = True
+        if repeated:
+            # Recorded, not hidden: the trace and the work record say how many repeats merged.
+            first["repeated_calls"] = repeated
         return first
 
     @staticmethod
@@ -1207,13 +1341,13 @@ class BaseSubAgent(ABC):
                 "  on its own. Never call done merely because more tool calls are needed.",
                 "",
                 "Your memory:",
-                f"  You see the task and at least your last {_CONVERSATION_WINDOW} exchanges; older ones",
-                "  leave your view a few at a time (read_turn_result shows an earlier result",
-                "  whole), and a long task may continue across several sittings. A runtime",
-                "  notice says when exchanges are about to leave: keep anything from them you",
-                "  will still need (a price, a constraint you checked, a decision) in",
-                "  working_notes, which every tool call accepts at no extra turn and which you",
-                "  see every turn. Until then everything is in view and no note is needed.",
+                "  You see the task and everything you have done in this step, with every",
+                "  result whole. A long task may continue across several sittings. Only on a",
+                "  step long enough to fill the model's context do your oldest exchanges",
+                "  leave your view, and a runtime notice says so beforehand: then keep what",
+                "  you will still need from them (a price, a constraint you checked, a",
+                "  decision) in working_notes, which every tool call accepts at no extra turn",
+                "  and which you see every turn. Until that notice, no note is needed.",
             ]
             return "\n".join(parts)
         parts += [
@@ -1245,10 +1379,9 @@ class BaseSubAgent(ABC):
             "  reports what a tool did, cite that call's receipt in it as tool_receipt_id.",
             "",
             "Your memory:",
-            f"  You see the task, your working notes and at least your last {_CONVERSATION_WINDOW} exchanges. Older",
-            "  exchanges are gone from view, and a long task continues across several",
-            "  sittings. A large earlier result may appear as a reference that",
-            "  read_turn_result shows whole again.",
+            "  You see the task, your working notes and everything you have done in this",
+            "  step, with every result whole, for as long as the model's context holds it.",
+            "  A long task continues across several sittings.",
             "  What you have established (a price, an option, a constraint you",
             "  checked, a page that has or lacks something, a decision) is kept only if",
             "  you write it on a NOTE: line. A note costs no turn: write it in the same",
@@ -1306,8 +1439,9 @@ class BaseSubAgent(ABC):
             return None  # nothing gathered, nothing to synthesize
         try:
             messages = [{"role": "system", "content": system_prompt}]
-            _thread_history(messages, conversation_history)
+            _thread_history(messages, self._visible(conversation_history))
             kwargs: Dict[str, Any] = {"model": model} if model else {}
+            kwargs.update(self._reasoning_option(state.context))
             if self._native_protocol:
                 instruction = (
                     f"Your execution budget is exhausted ({exhausted}). Only done is "
@@ -1438,6 +1572,13 @@ class BaseSubAgent(ABC):
     # ──────────────────────────────────────────────────────────────────────
     # OODA Loop
     # ──────────────────────────────────────────────────────────────────────
+
+    def _reasoning_option(self, context: Optional[Dict]) -> Dict[str, Any]:
+        """The reasoning level this run's calls carry: the task's own (context["reasoning"]),
+        else the role's lease; none lets the model's declared level apply."""
+        lease = getattr(getattr(self, "_cognition", None), "lease", None)
+        level = (context or {}).get("reasoning") or getattr(lease, "reasoning", None)
+        return {"reasoning": level} if level else {}
 
     async def run(
         self,
@@ -1605,6 +1746,8 @@ class BaseSubAgent(ABC):
         # (prevents amnesia — the LLM sees its own prior reasoning); a
         # continued step picks up the exchanges its last epoch checkpointed.
         conversation_history: List[Dict[str, Any]] = list(state.conversation)
+        # What the agent sees of it: all of it, while the model's context has the room.
+        self._view_start, self._view_room = 0, self._view_budget(model)
 
         # Per-dispatch metadata channel (issue #88): tools stamp identity
         # facts here (e.g. the coder's registry function_id) and the success
@@ -1669,7 +1812,7 @@ class BaseSubAgent(ABC):
 
             # ═══ 1. OBSERVE — Build context from state ═══
             # Results in the conversation are shown there whole; the action list points to them.
-            visible = _in_view(conversation_history)
+            visible = self._visible(conversation_history)
             in_conversation = frozenset(
                 entry["receipt_id"] for entry in visible if entry.get("receipt_id")
             )
@@ -1707,7 +1850,7 @@ class BaseSubAgent(ABC):
                 # since the last turn follows the conversation.
                 user_prompt = self._build_user_prompt(state, constant_block)
                 messages.append({"role": "user", "content": user_prompt})
-                _thread_history(messages, conversation_history)
+                _thread_history(messages, visible)
                 news = self._turn_news(conversation_history, visible, first=turn == opening_turn)
                 if news:
                     messages.append({"role": "user", "content": news})
@@ -1719,7 +1862,7 @@ class BaseSubAgent(ABC):
                 )
             else:
                 user_prompt = self._build_user_prompt(state, context_block)
-                _thread_history(messages, conversation_history)
+                _thread_history(messages, visible)
                 messages.append({"role": "user", "content": user_prompt})
 
             _trace.log_llm_request(system_prompt[:300], user_prompt[:500], model=model)
@@ -1727,6 +1870,7 @@ class BaseSubAgent(ABC):
             kwargs = {}
             if model:
                 kwargs["model"] = model
+            kwargs.update(self._reasoning_option(state.context))
             tools_by_function: Dict[str, str] = {}
             if self._native_protocol:
                 tool_specs, tools_by_function = self._native_tool_specs(state.context)
@@ -1794,7 +1938,9 @@ class BaseSubAgent(ABC):
                         metadata={
                             "tokens": total_tokens,
                             "cost_usd": total_cost,
-                            "typed_outcome": "CONTINUE_NEW_EXECUTION_EPOCH",
+                            # A provider outage resumes the same way, after the mesh waits.
+                            "typed_outcome": getattr(e, "typed_outcome", None)
+                            or "CONTINUE_NEW_EXECUTION_EPOCH",
                             "checkpointed": memory is not None,
                         },
                     )
@@ -1819,6 +1965,11 @@ class BaseSubAgent(ABC):
             total_cost += llm_result.get("cost_usd", 0.0)
             if self._native_protocol:
                 parsed = self._parse_native_turn(llm_result, tools_by_function)
+                if parsed.get("repeated_calls"):
+                    merged = state.internal_variables.setdefault("_repeated_calls", {})
+                    for tool, count in parsed["repeated_calls"].items():
+                        merged[tool] = merged.get(tool, 0) + count
+                    _trace.log_event("repeated_calls_merged", {"calls": parsed["repeated_calls"]})
             else:
                 parsed = self._parse_response_for_contract(content, context)
                 if parsed.get("type") == "done":
@@ -2127,6 +2278,7 @@ class BaseSubAgent(ABC):
                     duration_ms=tool_duration_ms,
                 )
                 turn_log["tool_receipt_id"] = tool_receipt.receipt_id
+                self._keep_digest(state, tool_receipt)
                 # The receipt's number names this result across the step's epochs; the loop's turn restarts in each.
                 call = state.tool_results_recorded
 
@@ -2216,17 +2368,12 @@ class BaseSubAgent(ABC):
                     "observation": observation,
                     "images": observed_images,
                     "tool_call": native_call,
+                    "native_turn": parsed.get("native_turn"),
                     "receipt_id": tool_receipt.receipt_id,
                     "perception": tool_name in self.perception_tools,
                     "superseded": (
                         f"[Turn {call}] {turn_log['status']}; "
                         "a later perception replaced this view. Full result: call "
-                        f'read_turn_result with {{"turn": {call}}}'
-                    ),
-                    "reference": (
-                        f"[Turn {call}] {turn_log['status']}, "
-                        f"receipt {tool_receipt.receipt_id}, {len(result_str)} characters, "
-                        "shown whole when it arrived. Read it whole again: call "
                         f'read_turn_result with {{"turn": {call}}}'
                     ),
                 })
@@ -2501,6 +2648,7 @@ class BaseSubAgent(ABC):
                 action.tool, params, result, error=error, timestamp=started_at,
                 duration_ms=round((time.monotonic() - started) * 1000),
             )
+            self._keep_digest(state, receipt)
             if isinstance(result, dict) and result.get("performed") is False:
                 state.add_thought(
                     f"[HITL APPROVED, NOT YET PERFORMED] The person approved: {action.consequence}. "
@@ -2524,11 +2672,46 @@ class BaseSubAgent(ABC):
         """Whether the approved action still targets what the person approved."""
         return True
 
+    #: Share of the model's context (after its output allowance) the conversation may fill.
+    #: The rest holds the instructions, the tools, the task and its state, and the error
+    #: of counting tokens before the provider does.
+    context_share = 0.75
+    _view_start = 0
+    _view_room = 0
+
+    def _view_budget(self, model) -> int:
+        """Tokens the conversation may fill, from the context of the model in use."""
+        from jarviscore.execution.llm import UNDECLARED_CONTEXT_WINDOW
+
+        _note_retired_settings()
+        window = getattr(self.llm_client, "context_window", None)
+        allowance = getattr(self.llm_client, "_declared_output_allowance", None)
+        try:
+            context = int(window(model)) if callable(window) else UNDECLARED_CONTEXT_WINDOW
+            output = int(allowance(model)) if callable(allowance) else 0
+        except Exception:  # noqa: BLE001 - a client that cannot say is an undeclared model
+            context, output = UNDECLARED_CONTEXT_WINDOW, 0
+        if output >= context:
+            raise ValueError(
+                f"The output ceiling of {model or 'the model'} ({output} tokens) fills its whole "
+                f"context window ({context}), leaving nothing for the agent's own work. Declare "
+                "its real window in LLM_MODEL_CONTEXT_WINDOWS, or a lower ceiling in "
+                "LLM_MODEL_OUTPUT_LIMITS."
+            )
+        return int((context - output) * self.context_share)
+
+    def _visible(self, conversation_history: list) -> list:
+        """The exchanges in the agent's view this turn (see ``_view``)."""
+        if not self._view_room:
+            self._view_room = self._view_budget(None)
+        self._view_start, visible = _view(conversation_history, self._view_room, self._view_start)
+        return visible
+
     def _checkpoint_json(self, state: KernelState, conversation_history: list) -> str:
         """The checkpoint a resume or the next epoch restores, with this subagent's runtime as it stands."""
         self._attach_turn_lead(conversation_history)
         self._save_subagent_state(state)
-        return _checkpoint(state, conversation_history)
+        return _checkpoint(state, self._visible(conversation_history))
 
     def _attach_turn_lead(self, conversation_history: list) -> None:
         """Keep what the runtime told the agent this turn before the first exchange it led to."""
@@ -2554,10 +2737,11 @@ class BaseSubAgent(ABC):
         running_low = getattr(self._cognition, "budget_running_low", None)
         if first or (callable(running_low) and running_low()):
             lines.append(self._cognition.budget_facts())
-        if _leaves_view_soon(conversation_history):
+        if _leaves_view_soon(visible, self._view_room):
             lines.append(
-                "Your oldest exchanges leave your view within a turn or two; keep in "
-                "working_notes anything from them you will still need."
+                "This step has nearly filled the model's context: your oldest exchanges "
+                "leave your view within a turn or two. Keep in working_notes anything "
+                "from them you will still need."
             )
         return "## RUNTIME NOTICE\n" + "\n".join(lines) if lines else ""
 
@@ -2744,6 +2928,9 @@ class BaseSubAgent(ABC):
             entry = record.setdefault(receipt.tool_name, {"calls": 0, "succeeded": 0})
             entry["calls"] += 1
             entry["succeeded"] += receipt.status == "success"
+        # Identical calls written twice in one reply ran once; how many were merged is kept.
+        for tool, count in ((state.internal_variables or {}).get("_repeated_calls") or {}).items():
+            record.setdefault(tool, {"calls": 0, "succeeded": 0})["repeated"] = count
         return record
 
     @staticmethod

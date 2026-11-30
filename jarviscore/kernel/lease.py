@@ -91,6 +91,10 @@ class ExecutionLease:
     # Values: "nano" | "standard" | "heavy" | None
     # Set in ROLE_LEASE_PROFILES; can be overridden per-call via context["complexity"].
     complexity: Optional[str] = None
+    # How long this role's model calls reason ("low" | "medium" | "high" | None). None sends
+    # nothing, so the model's declared level (LLM_MODEL_REASONING_LEVELS) applies. Set in a
+    # role profile (kernel_role_profiles); can be overridden per-call via context["reasoning"].
+    reasoning: Optional[str] = None
 
     # Mutable tracking
     thinking_used: int = 0
@@ -194,6 +198,7 @@ class ExecutionLease:
                 "remaining_ms": round(self.remaining_wall_clock_ms(), 1),
             },
             "model_tier": self.model_tier,
+            "reasoning": self.reasoning,
             "expired": self.is_expired(),
         }
 
