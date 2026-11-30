@@ -190,6 +190,23 @@ class TestTheAgent:
         assert "ask_agents" in tools
         assert not {"ask_peer", "ask_capability", "broadcast_update", "list_peers"} & set(tools)
 
+    def test_it_still_cannot_when_the_mesh_attaches_its_peers_again(self):
+        """The Mesh re-attaches its tools to every sub-agent whenever its members change
+        (another session's work scaled a pool). Live, that handed the room agent ask_peer
+        back: it asked a reviewer directly, out of the room, and the person got no reply."""
+        from types import SimpleNamespace
+
+        from jarviscore.room.agent import ROOM_ROLE, RoomKernel
+
+        names = ["ask_peer", "ask_capability", "broadcast_update", "list_peers"]
+        kernel = RoomKernel(llm_client=None, room_agent=RoomAgent())
+        peers = SimpleNamespace(as_tool=lambda: SimpleNamespace(
+            tool_names=names,
+            schema=[{"name": n, "description": n, "parameters": {}} for n in names]))
+        kernel._subagent_cache[ROOM_ROLE] = kernel._create_subagent(ROOM_ROLE, "desk")
+        kernel.attach_mesh_capabilities(peers=peers, mailbox=None)
+        assert not set(names) & set(kernel._subagent_cache[ROOM_ROLE]._tools)
+
     async def test_converse_needs_an_authenticated_person(self, room):
         with pytest.raises(TypeError, match="Person who spoke"):
             await RoomAgent().converse(room, "alice", "ship it")
@@ -210,6 +227,29 @@ class TestWorking:
         finished = next(p for p in surface.thread("m1") if "the agents finished" in p.text)
         assert finished.detail == "Moved it to Wednesday."
         assert room.proposal(proposal).asked_by == "alice"
+
+    async def test_a_surface_chooses_what_it_shows_of_the_feed_by_kind(self, room, talk):
+        """`show_item` gets each feed line with its kind, so a surface leaves lines out
+        (or words them itself) without matching the line's text."""
+        shown = []
+
+        class Brief(MemorySurface):
+            async def show_item(self, thread, item, *, to=None, withheld=False):
+                shown.append(item.kind)
+                if item.kind != "ask.finished":
+                    return ""  # no plan, no steps, no request line
+                return await self.say(thread, f"Done: {item.detail}")
+
+        with_agents(room)
+        conversation, agent, surface = await talk(room, surface=Brief())
+        await room.ask("Move the announcement to Wednesday", asked_by=alice, workflow_id="wf-1")
+        await until(lambda: any(p.text.startswith("Done:") for p in surface.posts))
+
+        texts = [p.text for p in surface.posts if not p.proposal]
+        assert "Done: Moved it to Wednesday." in texts
+        assert not any("asked:" in t or "the agents finished" in t for t in texts)
+        assert {"ask.started", "ask.finished"} <= set(shown)
+        assert shown[0] == "surface.connected" and not any("connected here" in t for t in texts)
 
     async def test_feedback_redoes_the_proposal_with_the_persons_own_words(self, room, talk):
         asks = with_agents(room)

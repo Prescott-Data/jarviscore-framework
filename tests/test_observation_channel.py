@@ -15,7 +15,6 @@ from jarviscore.kernel.cognition import THINKING_TOOLS
 from jarviscore.kernel.state import KernelState
 from jarviscore.kernel.subagent import (
     BaseSubAgent,
-    _TURN_RESULT_WINDOW,
     _observe,
     _READ_PAGE_LIMIT,
     _retain_turn_result,
@@ -89,9 +88,6 @@ class TestReadTurnResult:
         out = agent._tool_read_turn_result(turn=1)
         assert out["status"] == "error"
 
-    def test_window_constant_is_positive(self):
-        assert _TURN_RESULT_WINDOW >= 1
-
     def test_a_large_listing_is_retained_whole_up_to_its_page_token(self, agent, state_with_ring):
         listing = str({"messages": [{"id": f"m{i}", "snippet": "s" * 400} for i in range(100)],
                        "next_page_token": "PAGE-2"})
@@ -108,14 +104,18 @@ class TestReadTurnResult:
         assert "".join(pages) == listing
         assert listing.endswith("'next_page_token': 'PAGE-2'}")
 
-    def test_an_old_turn_is_released_whole_and_the_agent_is_told_why(self, agent, state_with_ring):
-        for turn in range(5, 5 + _TURN_RESULT_WINDOW):
-            _retain_turn_result(state_with_ring.internal_variables, turn, f"result {turn}")
+    def test_an_old_turn_is_released_whole_and_the_agent_is_told_why(self, agent, state_with_ring, monkeypatch):
+        import jarviscore.kernel.subagent as subagent
+
+        # Results are kept by total size alone, however many calls ago they were made.
+        monkeypatch.setattr(subagent, "_TURN_RESULT_BUDGET", 60)
+        for turn in range(5, 15):
+            _retain_turn_result(state_with_ring.internal_variables, turn, f"result {turn:02d}")
 
         out = agent._tool_read_turn_result(turn=3)
 
         assert out["status"] == "error"
-        assert "was released because only the last" in out["error"]
+        assert "was released because retained results are kept within" in out["error"]
         assert "repeat that call" in out["error"]
 
     def test_the_size_budget_releases_whole_older_turns_never_part_of_one(self, agent, monkeypatch):

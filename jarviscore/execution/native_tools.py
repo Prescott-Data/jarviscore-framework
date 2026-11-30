@@ -13,7 +13,6 @@ native shape; the adapters in :mod:`jarviscore.execution.llm` call them.
 import base64
 import json
 import uuid
-import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from jarviscore.execution import multimodal
@@ -127,20 +126,14 @@ def anthropic_tools(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     ]
 
 
-# Claude models that refuse forced tool use (`any` / `tool` is a 400): Opus and Sonnet 5.5,
-# Fable and Mythos 5.1, and later generations. They are asked with `auto`; a turn that answers
-# in text instead is a raw turn, which the Kernel already handles.
-_UNFORCEABLE_CLAUDE = re.compile(
-    r"claude-(?:(?:opus|sonnet)-5-(?:[5-9]|\d\d)|(?:fable|mythos)-5-(?:[1-9]|\d\d)"
-    r"|(?:opus|sonnet|haiku|fable|mythos)-(?:[6-9]|\d\d))"
-)
-
-
 def anthropic_tool_choice(
-    tool_choice: Any, parallel_tool_calls: Optional[bool], model: str = ""
+    tool_choice: Any, parallel_tool_calls: Optional[bool], forceable: bool = True,
 ) -> Dict[str, Any]:
+    """Anthropic's tool_choice. A model that refuses forced tool use (``forceable=False``,
+    declared in LLM_MODEL_TOOL_CHOICE) is asked with ``auto`` where ``any`` was meant; a turn
+    that answers in text instead is a raw turn, which callers already handle."""
     choice = {"required": "any", "auto": "auto", "none": "none"}.get(tool_choice, "auto")
-    if choice == "any" and _UNFORCEABLE_CLAUDE.search(model or ""):
+    if choice == "any" and not forceable:
         choice = "auto"
     selected: Dict[str, Any] = {"type": choice}
     if parallel_tool_calls is False and choice != "none":
@@ -264,6 +257,13 @@ def genai_contents(messages: List[Dict[str, Any]], types: Any) -> Tuple[Optional
             add("model", parts)
         else:
             add("user", media(content))
+    # Vertex refuses a user turn whose text follows its function responses ("Requests ending
+    # with a model turn are not supported"), so a turn's text goes first; the responses keep
+    # their order and nothing is dropped.
+    for turn in contents:
+        if turn.role == "user" and any(part.function_response for part in turn.parts):
+            turn.parts = ([part for part in turn.parts if not part.function_response]
+                          + [part for part in turn.parts if part.function_response])
     return ("\n\n".join(system) or None), contents
 
 

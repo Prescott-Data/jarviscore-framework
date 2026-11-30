@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -15,6 +17,48 @@ class WorkflowBudgetExceeded(RuntimeError):
     def __init__(self, message: str, *, recoverable: bool = True):
         super().__init__(message)
         self.recoverable = bool(recoverable)
+
+
+class ProviderUnavailable(WorkflowBudgetExceeded):
+    """Every model provider was unreachable, overloaded or closed.
+
+    Nothing about the work is wrong, so it is a resumable interruption like an exhausted
+    epoch: agents checkpoint and the step resumes later. The mesh waits before resuming
+    and does not spend the step's epoch limit on it. The provider's own error is the cause.
+    """
+
+    typed_outcome = "PROVIDER_UNAVAILABLE"
+
+    def __init__(self, message: str):
+        super().__init__(message, recoverable=True)
+
+
+# 408 timeout, 425 too early, 429 rate limited, 5xx server-side, 529 overloaded.
+_UNAVAILABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504, 529})
+
+# Before Python 3.11 asyncio's and concurrent.futures' timeouts are their own classes, not
+# the builtin TimeoutError.
+_AWAY = (ProviderUnavailable, ConnectionError, TimeoutError, asyncio.TimeoutError,
+         concurrent.futures.TimeoutError)
+
+
+def is_provider_outage(error: BaseException | None) -> bool:
+    """Whether a provider error says the provider is away rather than refusing the request."""
+    seen: set[int] = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, _AWAY):
+            return True
+        if getattr(error, "status_code", None) in _UNAVAILABLE_STATUS:
+            return True
+        name = type(error).__name__
+        # httpx / openai / anthropic transport errors, without importing every SDK.
+        if name in {"APIConnectionError", "APITimeoutError", "ConnectError", "ConnectTimeout",
+                    "ReadTimeout", "RemoteProtocolError", "ServerDisconnectedError",
+                    "ClientConnectorError"}:
+            return True
+        error = error.__cause__ or error.__context__
+    return False
 
 
 @dataclass(frozen=True)

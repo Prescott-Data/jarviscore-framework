@@ -109,9 +109,30 @@ class Settings(BaseSettings):
     # bill hidden reasoning against it; declare their ceilings below instead.
     llm_default_max_tokens: int = 4000
     # Declared completion-token ceiling per model or deployment name, e.g.
-    # LLM_MODEL_OUTPUT_LIMITS='{"gpt-5.2-chat": 128000}'. Declared models get
+    # LLM_MODEL_OUTPUT_LIMITS='{"gpt-5.2-chat": 32000}' (it must leave room in the model's
+    # context window, LLM_MODEL_CONTEXT_WINDOWS). Declared models get
     # their full ceiling, bounded by the remaining workflow budget.
     llm_model_output_limits: Dict[str, int] = Field(default_factory=dict)
+    # Declared context window per model or deployment name, in tokens, e.g.
+    # LLM_MODEL_CONTEXT_WINDOWS='{"gemini-2.5-pro": 1048576}'. An agent keeps everything
+    # it has done in a step in view while it fits this; an undeclared model is given
+    # llm_default_context_window.
+    llm_model_context_windows: Dict[str, int] = Field(default_factory=dict)
+    llm_default_context_window: int = 128_000
+    # Declared reasoning level per model or deployment name ("low", "medium", "high"), e.g.
+    # LLM_MODEL_REASONING_LEVELS='{"gemini-3-pro": "low"}'. It is sent with every call
+    # to that model: as Gemini's thinking level on the Gemini and Vertex AI providers, and
+    # as the standard reasoning effort on an OpenAI-style endpoint (Azure, or a gateway
+    # that fronts other providers), and as Claude's effort. A call or role may name its own level
+    # (generate(reasoning=...), kernel_role_profiles), which wins; only a model declared here takes
+    # one. An undeclared model is sent none and decides for itself.
+    llm_model_reasoning_levels: Dict[str, str] = Field(default_factory=dict)
+    # The most a model may be asked of tool use, per model or deployment name: "auto" for
+    # a model that refuses forced tool use (Claude Opus 5.5, Sonnet 5.5, Fable and Mythos
+    # 5.1 and 5.2 answer a required tool choice with a 400), e.g.
+    # LLM_MODEL_TOOL_CHOICE='{"claude-opus-5-5": "auto"}'. A required tool choice is then
+    # sent as auto. An undeclared model is sent what the call asks for.
+    llm_model_tool_choice: Dict[str, str] = Field(default_factory=dict)
     # Price per 1M tokens for models the built-in table lacks, or to override it, e.g.
     # LLM_PRICES='{"gpt-5.6-luna": {"input": 1.25, "output": 10.0, "cached": 0.125}}'.
     llm_prices: Dict[str, Dict[str, float]] = Field(default_factory=dict)

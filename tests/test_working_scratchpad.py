@@ -94,7 +94,7 @@ def test_the_agent_is_told_what_it_forgets_and_how_to_keep_it():
     # Registered but unexplained, the tool went unused in 15 live runs.
     prompt = _Agent()._build_system_prompt()
 
-    assert "Your memory:" in prompt and "last 10 exchanges" in prompt
+    assert "Your memory:" in prompt and "everything you have done in this" in prompt
     assert "NOTE: line" in prompt and "costs no turn" in prompt
 
 
