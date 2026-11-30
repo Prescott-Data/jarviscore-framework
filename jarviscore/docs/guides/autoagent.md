@@ -46,7 +46,7 @@ the Mesh or Kernel needs them to route, authorize, or validate work.
 | `description` | No | One-sentence purpose used by peers for routing decisions |
 | `capability_descriptions` | No | Mapping from capability name to a concrete routing description. Distributed planning uses it instead of guessing from a short tag. |
 | `capability_contracts` | No | Mapping from capability name to authorized `effects`, provider `systems`, and optional planner-visible `produces` artifact descriptions. |
-| `output_schema` | No | Pydantic model class enforced on CoderSubAgent execution output. Validate other role outputs or richer work products in an application subclass. |
+| `output_schema` | No | Pydantic model class for the agent's result. It shapes the `done` call, and `done` is refused, with the failing rules shown to the agent, until the result is a valid instance (validators included). |
 | `default_kernel_role` | No | Preferred fallback role for specialist agents. Built-ins are `"researcher"`, `"coder"`, `"communicator"`, and `"browser"`; products may register custom roles through an extended Kernel. Leave unset for generalists. |
 | `goal_oriented` | No | Defaults to `False`; set `True` for multi-step goal decomposition |
 | `requires_auth` | No | Defaults to `False`; set `True` to receive Nexus-backed `_auth_manager` |
@@ -260,7 +260,12 @@ Some steps already say which sub-agent they need, so the Kernel routes them with
 | Declares a role (`execution_contract.kernel_role` or `default_kernel_role`) | that role |
 | The Mesh's own response step (`effect: final_response`) | `communicator` |
 
-Everything else goes to the structured router.
+Everything else goes to the structured router. When the task needs no role at
+all (summarising, rewording, explaining or drafting from what the task gives,
+with no tool, lookup, calculation or action), the router answers it in the same
+call, following the agent's `system_prompt`, so the reply costs one model call.
+This applies only when the router runs on the model the communicator would use;
+set `KERNEL_ROUTER_MAY_ANSWER=false` to always route.
 
 ### Analysis, not code: the `single_response` contract
 

@@ -339,6 +339,10 @@ class AutoAgent(Profile):
         # 1. Initialize LLM (auto-detects providers)
         self._logger.info("Initializing LLM client...")
         self.llm = create_llm_client(config)
+        # The handshake overlaps the rest of setup instead of the first call.
+        start_warming = getattr(self.llm, "start_warming", None)
+        if callable(start_warming):
+            start_warming()
 
         # 2. Initialize search (zero-config)
         self._logger.info("Initializing internet search...")
@@ -472,6 +476,15 @@ class AutoAgent(Profile):
                 await search.close()
             except Exception as exc:
                 self._logger.warning("[AutoAgent] Search client close failed: %s", exc)
+        llm = getattr(self, "llm", None)
+        if llm is not None and hasattr(llm, "close"):
+            try:
+                await llm.close()
+            except Exception as exc:
+                self._logger.warning("[AutoAgent] LLM client close failed: %s", exc)
+        from jarviscore.nexus.call_proxy import close_pooled_clients
+
+        await close_pooled_clients()
         await super().teardown()
 
     def _load_agent_profile(self) -> None:
@@ -671,6 +684,7 @@ class AutoAgent(Profile):
                             "error": str(budget_exc), "result_summary": str(budget_exc),
                             "tokens": {"input": 0, "output": 0, "total": 0}, "cost_usd": 0.0,
                             "repairs": 0, "agent_id": self.agent_id, "role": self.role}
+                typed = getattr(budget_exc, "typed_outcome", None) or "CONTINUE_NEW_EXECUTION_EPOCH"
                 return {
                     "status": "epoch_exhausted",
                     "output": None,
@@ -681,8 +695,9 @@ class AutoAgent(Profile):
                     "repairs": 0,
                     "agent_id": self.agent_id,
                     "role": self.role,
+                    "typed_outcome": typed,
                     "yield_metadata": {
-                        "typed_outcome": "CONTINUE_NEW_EXECUTION_EPOCH",
+                        "typed_outcome": typed,
                         "checkpointed": False,
                     },
                 }
@@ -750,7 +765,7 @@ class AutoAgent(Profile):
                         for key in (
                             "yield_pending", "typed_outcome", "hitl_type",
                             "system", "connection_id", "workflow_id", "step_id",
-                            "action_id", "action", "consequence",
+                            "action_id", "action", "consequence", "binding",
                             "autonomous_paths_exhausted", "human_exclusive",
                         )
                         if final_metadata.get(key) is not None
@@ -854,7 +869,7 @@ class AutoAgent(Profile):
                         for key in (
                             "yield_pending", "typed_outcome", "hitl_type", "system",
                             "connection_id", "workflow_id", "step_id",
-                            "action_id", "action", "consequence",
+                            "action_id", "action", "consequence", "binding",
                         )
                         if meta.get(key) is not None
                     },
@@ -900,6 +915,9 @@ class AutoAgent(Profile):
                         "✓ Kernel execution succeeded (agent=%s, dispatches=%d)",
                         self.agent_id, len(meta.get("dispatches", []))
                     )
+                elif output.status == "yield":
+                    # Waiting for a person (an approval, a connection): not a failure.
+                    self._logger.info("⏸ Kernel execution paused: %s", output.summary)
                 else:
                     self._logger.warning("✗ Kernel execution: %s", output.summary)
 

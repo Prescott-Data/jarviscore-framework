@@ -100,10 +100,17 @@ result = await mesh.execute_goal(
     context={"tenant_id": "acme"},
 )
 
-print(result["status"])
-print(result["obligation_status"])
-print(result["response_status"])
+print(result["status"])            # completed, waiting, failed or cancelled
+print(result["result_summary"])    # the answer
+print(result["output"])            # what the final step delivered
+print(result["evidence"])          # every step's tool observations
 ```
+
+`output` and `evidence` are the same as `run_task()` returns. A failed goal
+carries `error`, the failing step's reason. When a step is
+paused for a person, `status` is `waiting` and `result["waiting"]` names the
+step, why it waits and its `metadata`. `steps` still holds every step's record
+for anything more detailed.
 
 Caller context is copied without private keys or execution authority. The
 framework derives capability, effect and systems from the published step and
@@ -497,3 +504,18 @@ once and continues from now. The started goal's context carries
   `execution_budget`.
 - Configure `mesh_response_capability` only when a peer owns
   `final_response` authority.
+
+## When the model provider is away
+
+If every configured provider is unreachable, overloaded or rate-limited (a connection
+error, a timeout, or HTTP 408, 425, 429, 5xx or 529), the step is not failed: nothing about
+the work is wrong. The agent checkpoints, the step is marked `waiting_for_provider` with a
+`not_before` time, and it resumes after a wait that starts at a minute and doubles up to
+fifteen minutes. Planning waits the same way. The wait does not count against the step's
+epoch limit, and each outage is recorded in the workflow's ledger.
+
+A provider that refuses the request itself (a 400, an authentication error) still fails the
+step, loudly. A provider that never comes back (a misconfigured endpoint, for example) keeps
+the step waiting; the ledger's outage entries and a warning on each wait are how to see it,
+and cancelling the goal stops it.
+

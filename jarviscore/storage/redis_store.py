@@ -16,6 +16,7 @@ import redis
 from jarviscore.storage.errors import RoomStateChanged  # noqa: F401 (raised here, caught by rooms)
 
 from jarviscore.contracts.hitl import (
+    APPROVED_DECISIONS,
     HITLRequest,
     HITLResolution,
     HITLStatus,
@@ -1171,6 +1172,8 @@ class RedisContextStore:
         *,
         planner_id: str = "",
         error: str = "",
+        not_before: Optional[float] = None,
+        provider_outages: Optional[int] = None,
     ) -> None:
         payload = {
             "status": status,
@@ -1178,6 +1181,10 @@ class RedisContextStore:
             "error": error,
             "updated_at": time.time(),
         }
+        if not_before is not None:
+            payload["not_before"] = not_before
+        if provider_outages is not None:
+            payload["provider_outages"] = provider_outages
         self._redis.set(
             f"workflow_planning_status:{workflow_id}",
             json.dumps(payload),
@@ -1819,13 +1826,15 @@ class RedisContextStore:
                 interpretations[str(dependency_id)] = interpretation
         return interpretations
 
-    def init_workflow_graph(self, workflow_id: str, steps: List[Dict]) -> bool:
-        """Initialize Redis DAG for a workflow."""
+    def init_workflow_graph(self, workflow_id: str, steps: List[Dict],
+                            context: Optional[Dict[str, Any]] = None) -> bool:
+        """Initialize Redis DAG for a workflow; ``context`` is registered with its definition."""
         return self.publish_workflow(
             workflow_id,
             goal="",
             obligations=[],
             steps=steps,
+            context=context,
         )
 
     def get_step_status(self, workflow_id: str, step_id: str) -> Optional[str]:
@@ -2042,6 +2051,9 @@ class RedisContextStore:
                 if data.get("status") != "pending":
                     pipe.unwatch()
                     return False
+                if float(data.get("not_before") or 0) > time.time():
+                    pipe.unwatch()
+                    return False  # Waiting out a provider outage.
                 graph = {
                     str(dependency_id): json.loads(value)
                     for dependency_id, value in pipe.hgetall(graph_key).items()
@@ -2457,6 +2469,63 @@ class RedisContextStore:
                     "step_id": step_id,
                     "agent_id": resume_agent_id,
                     "claim_id": claim_id,
+                    "timestamp": str(now),
+                })
+                pipe.expire(f"ledgers:{workflow_id}", self._ttl_seconds)
+                pipe.delete(lock_key)
+                pipe.execute()
+                return True
+            except redis.WatchError:
+                continue
+
+    def postpone_claimed_step(
+        self,
+        workflow_id: str,
+        step_id: str,
+        claim_id: str,
+        *,
+        resume_agent_id: str,
+        longest_wait: float = 900.0,
+    ) -> bool:
+        """Requeue a step whose model provider was away, after a wait that grows per outage.
+
+        The step resumes from its checkpoint; unlike an exhausted epoch this spends no
+        execution epoch, because nothing about the work was wrong.
+        """
+        lock_key = f"step_lock:{workflow_id}:{step_id}"
+        graph_key = f"workflow_graph:{workflow_id}"
+        cancelled_key = f"workflow_cancelled:{workflow_id}"
+        pipe = self._redis.pipeline()
+        while True:
+            try:
+                pipe.watch(lock_key, graph_key, cancelled_key)
+                if pipe.exists(cancelled_key) or pipe.get(lock_key) != claim_id:
+                    pipe.unwatch()
+                    return False
+                raw = pipe.hget(graph_key, step_id)
+                if raw is None:
+                    pipe.unwatch()
+                    return False
+                data = json.loads(raw)
+                now = time.time()
+                outages = int(data.get("provider_outages") or 0) + 1
+                data.update({
+                    "status": "pending",
+                    "resume_agent_id": resume_agent_id,
+                    "resume_context": {"_resume": True, "_new_execution_epoch": True},
+                    "provider_outages": outages,
+                    "not_before": now + min(longest_wait, 60.0 * 2 ** (outages - 1)),
+                    "updated_at": now,
+                })
+                data.pop("claim_expires_at", None)
+                pipe.multi()
+                pipe.hset(graph_key, mapping={step_id: json.dumps(data, default=str)})
+                pipe.xadd(f"ledgers:{workflow_id}", {
+                    "event": "step_postponed_provider_unavailable",
+                    "step_id": step_id,
+                    "agent_id": resume_agent_id,
+                    "claim_id": claim_id,
+                    "not_before": str(data["not_before"]),
                     "timestamp": str(now),
                 })
                 pipe.expire(f"ledgers:{workflow_id}", self._ttl_seconds)
@@ -2910,7 +2979,7 @@ class RedisContextStore:
         serialized = json.dumps(event)
         # PubSub for real-time streaming
         receivers = self._redis.publish(channel, serialized)
-        # List for replay/audit
+        # List for history (expires with the store TTL)
         list_key = f"trace_log:{channel}"
         self._redis.rpush(list_key, serialized)
         self._redis.expire(list_key, self._ttl_seconds)
@@ -2984,10 +3053,11 @@ class RedisContextStore:
         logger.info(f"HITL resolved: {workflow_id}/{step_id} -> {decision}")
         return True
 
-    def _close_hitl(self, workflow_id: str, step_id: str, fields: Dict[str, str]) -> Optional[bool]:
+    def _close_hitl(self, workflow_id: str, step_id: str, fields: Dict[str, str],
+                    action_id: Optional[str] = None) -> Optional[bool]:
         """Write ``fields`` only if the request is still pending: True if this call
         closed it, False if something else did first, None if there is no request."""
-        key = f"hitl_request:{workflow_id}:{step_id}"
+        key = self._hitl_key(workflow_id, step_id, action_id)
         with self._redis.pipeline() as pipe:
             while True:
                 try:
@@ -3017,6 +3087,33 @@ class RedisContextStore:
             "resolved_by": responder, "note": comment,
             "resolved_at": str(time.time()),
         })
+
+    def resolve_hitl_action_once(self, workflow_id: str, step_id: str, action_id: str,
+                                 decision: str, responder: str = "",
+                                 comment: str = "",
+                                 approver: Optional[Dict[str, Any]] = None) -> Optional[bool]:
+        """Decide a waiting consequential action atomically: True if this call decided
+        it, False if it was already decided, None if there is no such request.
+        ``approver`` (subject, roles, assurance, how they were authenticated) is kept
+        with the decision."""
+        normalized = normalize_hitl_decision(decision).value
+        fields = {
+            "status": HITLStatus.resolved.value,
+            "decision": normalized,
+            "responder": responder, "comment": comment,
+            "resolved_by": responder, "note": comment,
+            "resolved_at": str(time.time()),
+        }
+        for name, value in (approver or {}).items():
+            fields[name] = json.dumps(value) if isinstance(value, (list, dict)) else str(value)
+        won = self._close_hitl(workflow_id, step_id, fields, action_id=action_id)
+        if won:
+            self.append_ledger_entry(workflow_id, {
+                "event": "hitl_resolved", "step_id": step_id,
+                "action_id": action_id, "decision": normalized,
+                "resolved_by": responder, "timestamp": str(time.time()),
+            })
+        return won
 
     def expire_hitl_request(self, workflow_id: str, step_id: str) -> Optional[bool]:
         """Close a pending request nobody answered: True if it was still pending."""
@@ -3082,6 +3179,10 @@ class RedisContextStore:
             return None
         return HITLResolution.from_raw(raw)
 
+    def hitl_action_index(self, workflow_id: str) -> Dict[str, str]:
+        """Every consequential action a workflow raised for a decision: action id to step id."""
+        return dict(self._redis.hgetall(f"hitl_actions:{workflow_id}"))
+
     def get_hitl_action_step(self, workflow_id: str, action_id: str) -> Optional[str]:
         """The step whose consequential action ``action_id`` waits on a person."""
         return self._redis.hget(f"hitl_actions:{workflow_id}", action_id)
@@ -3098,6 +3199,51 @@ class RedisContextStore:
                 requests.append(raw)
         return requests
 
+    def claim_hitl_execution(self, workflow_id: str, step_id: str, action_id: str) -> Optional[bool]:
+        """Mark an approved, unsettled action as being carried out, atomically.
+
+        True if this call claimed it; False if it is not approved, already settled,
+        or already being carried out (perhaps by a run that stopped half way, in
+        which case its outcome is unknown); None if there is no such request.
+        """
+        key = self._hitl_key(workflow_id, step_id, action_id)
+        approved = {decision.value for decision in APPROVED_DECISIONS}
+        with self._redis.pipeline() as pipe:
+            while True:
+                try:
+                    pipe.watch(key)
+                    if not pipe.exists(key):
+                        pipe.unwatch()
+                        return None
+                    status, decision, outcome, executing = pipe.hmget(
+                        key, "status", "decision", "outcome", "executing_at"
+                    )
+                    if (
+                        status != HITLStatus.resolved.value or decision not in approved
+                        or outcome is not None or executing is not None
+                    ):
+                        pipe.unwatch()
+                        return False
+                    pipe.multi()
+                    pipe.hset(key, "executing_at", str(time.time()))
+                    pipe.execute()
+                    return True
+                except redis.WatchError:
+                    continue
+
+    def release_hitl_execution(self, workflow_id: str, step_id: str, action_id: str) -> None:
+        """An action refused before it acted changed nothing; it may be carried out again."""
+        self._redis.hdel(self._hitl_key(workflow_id, step_id, action_id), "executing_at")
+
+    def reopen_hitl_action(self, workflow_id: str, step_id: str, action_id: str, reason: str) -> None:
+        """Put a decided action back before a person: its approver no longer meets policy."""
+        key = self._hitl_key(workflow_id, step_id, action_id)
+        self._redis.hset(key, mapping={
+            "status": HITLStatus.pending.value, "reopened_because": reason,
+        })
+        self._redis.hdel(key, "decision", "resolved_by", "responder", "approver",
+                         "approver_roles", "approver_scopes", "assurance", "authenticated_by", "resolved_at")
+
     def settle_hitl_action(self, workflow_id: str, step_id: str,
                            action_id: str, outcome: Dict[str, Any]) -> None:
         """Bind what became of a decided action to the decision itself."""
@@ -3106,6 +3252,7 @@ class RedisContextStore:
             "outcome": json.dumps(outcome, default=str),
             "settled_at": str(time.time()),
         })
+        self._redis.hdel(key, "executing_at")
         self.append_ledger_entry(workflow_id, {
             "event": "hitl_action_settled", "step_id": step_id,
             "action_id": action_id, "status": str(outcome.get("status") or ""),
@@ -3217,6 +3364,10 @@ class RedisContextStore:
         if self._redis.set(name, owner, nx=True, px=ms):
             return True
         return self._if_held(name, owner, lambda pipe: pipe.pexpire(name, ms))
+
+    def lease_holder(self, key: str) -> Optional[str]:
+        """Who holds ``key`` now, or None."""
+        return self._redis.get(f"lease:{key}")
 
     def release_lease(self, key: str, owner: str) -> bool:
         """Let go of ``key`` if ``owner`` still holds it."""

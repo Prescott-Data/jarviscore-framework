@@ -74,6 +74,37 @@ async def test_mesh_planner_builds_capability_dag_with_complete_obligation_cover
     assert all("json" in prompt for prompt in (obligation_prompt, dag_prompt, audit_prompt))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source_context", [
+    {"open_room": True, "workspace_source": {"file_count": 6, "manifest_path": "source-manifest.json"}},
+    {"source_snapshot": {"files": ["sources/register.csv"]}},
+])
+async def test_mesh_audit_retains_the_compiler_public_source_context(source_context):
+    context = {
+        **source_context,
+        "acting_for": "requester-17",
+        "work_method": "Inspect the exact authorized snapshot.",
+        "_private_receipt": "not-for-planning",
+    }
+    llm = MockLLMClient(responses=responses())
+    planner = MeshPlanner(llm, capabilities={"research": "Research evidence"})
+
+    await planner.plan("Find evidence", context=context)
+
+    compiler = llm.calls[1]["messages"][0]["content"]
+    auditor = llm.calls[2]["messages"][0]["content"]
+    decoder = json.JSONDecoder()
+    compiler_context, _ = decoder.raw_decode(compiler.split("PUBLIC CONTEXT:\n", 1)[1])
+    audit_context, _ = decoder.raw_decode(auditor.split("PUBLIC CONTEXT:\n", 1)[1])
+    assert audit_context == compiler_context
+    assert all(audit_context[key] == value for key, value in source_context.items())
+    assert "done_for" in audit_context and "requester-17" in audit_context["done_for"]
+    assert "acting_for" not in audit_context
+    assert "work_method" not in audit_context
+    assert "_private_receipt" not in audit_context
+    assert "not-for-planning" not in auditor
+
+
 def test_mesh_planner_renders_declared_capability_artifact():
     planner = MeshPlanner(
         MockLLMClient(),
@@ -1823,3 +1854,35 @@ async def test_the_audit_knows_proposing_is_how_shared_files_change():
     assert "Never require a `write` or a system to edit them" in with_files
     assert "including a redo of an earlier attempt" in with_files
     assert "Never require a `write` or a system to edit them" not in without_files
+
+
+@pytest.mark.asyncio
+async def test_the_planner_is_told_what_doing_work_for_a_person_means():
+    """A bare acting_for became plan steps to "resolve the person's own account" before acting."""
+    llm = MockLLMClient(responses=responses())
+    planner = MeshPlanner(llm, capabilities={"research": "Research evidence"})
+
+    await planner.plan("Find evidence", {"acting_for": "acme/dave", "room": {"id": "claims"}})
+
+    prompts = " ".join(call["messages"][0]["content"] for call in llm.calls)
+    assert '"acting_for"' not in prompts
+    assert "acme/dave. Every step runs as this person" in prompts
+    assert "No step finds, resolves or checks their account, identity or authority." in prompts
+    audit = next(call["messages"][0]["content"] for call in llm.calls
+                 if call["messages"][0]["content"].startswith("Audit"))
+    assert "Never require a step to find, resolve or name that person's account" in audit
+
+
+@pytest.mark.asyncio
+async def test_a_plan_cut_off_by_the_output_allowance_says_how_to_raise_it():
+    """A reasoning model can spend its whole allowance thinking and return no plan."""
+
+    class Exhausted:
+        async def generate(self, **_):
+            return {"content": "", "finish_reason": "length", "model": "gpt-5.6-luna",
+                    "tokens": {"output": 4000}}
+
+    with pytest.raises(MeshPlanError) as error:
+        await MeshPlanner(Exhausted(), capabilities={"research": "Find evidence"}).plan("Find evidence")
+    assert "LLM_MODEL_OUTPUT_LIMITS" in str(error.value)
+    assert '"gpt-5.6-luna": 32000' in str(error.value)

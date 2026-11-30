@@ -31,8 +31,6 @@ All notable changes to JarvisCore Framework are documented here. This project fo
 
 ---
 
-<div class="changelog-release" markdown>
-
 ## Unreleased
 
 ### Fixed
@@ -43,6 +41,403 @@ All notable changes to JarvisCore Framework are documented here. This project fo
 ### Added
 
 - `NEXUS_SEED_PROVIDERS` (default `true`): set `false` to skip the registration attempt entirely, for deployments behind a shared Gateway.
+
+---
+
+## 3.1.0 <span class="changelog-date">2026-11-29</span>
+
+<div class="changelog-meta" markdown>
+<a class="changelog-release-link" href="https://github.com/Prescott-Data/jarviscore-framework/releases/tag/v3.1.0" target="_blank" rel="noopener noreferrer">View release on GitHub →</a>
+</div>
+
+Reasoning levels on every provider, an agent's view sized by its model, provider outages that
+pause work instead of failing it, and Gemini tool turns that replay. Upgrading: if you set
+`SUBAGENT_TURN_RESULT_WINDOW` or `SUBAGENT_THREAD_RESULT_BUDGET`, remove them and declare
+`LLM_MODEL_CONTEXT_WINDOWS`; a turn's prompt can now be much larger on a large-window model.
+
+### Changed
+
+- `LLM_TEMPERATURE` is now applied: a call that names no temperature, as an agent's
+  turns do, uses it. Before, the setting was documented but never read and those calls
+  sampled at 0.7.
+- A reasoning model's level is declared per model with `LLM_MODEL_REASONING_LEVELS`
+  and sent with every call to it: Gemini's thinking level on the Gemini and Vertex AI
+  providers, the standard reasoning effort on an OpenAI-style endpoint (Azure or a
+  gateway), Claude's effort on the Anthropic provider. A call may name its own level
+  (`generate(reasoning=...)`), which wins over the declared one. Undeclared models decide
+  for themselves, as before.
+- **A provider outage pauses work instead of failing it.** When every provider is away
+  (connection error, timeout, 408/425/429/5xx/529), the step waits as `waiting_for_provider`
+  and resumes, with the wait doubling from one minute to fifteen; it does not spend the step's
+  epoch limit. `ProviderUnavailable` is the new exception. See "When the model provider is
+  away" in the goal-execution guide.
+- A `final_response_passthrough` step forwards its dependency's `result_summary` unchanged, so
+  the producer's reply is the goal's answer rather than "Task completed".
+- **The coder's workspace commands run under OS confinement by default**, where they were
+  refused unless `ALLOW_UNSAFE_LOCAL_EXECUTION` was set; without confinement they are still
+  refused. See "Sandbox execution" in the production guide.
+- **Tools may declare a digest** (`register_tool(..., digest=fn)`): the line a successful
+  result establishes, kept in the agent's working state and shown once the result has left view.
+- A fetched page's publisher metadata (schema.org JSON-LD and description tags) is returned as
+  `publisher_metadata` and appended to `content` as a labelled section, so `content` is longer
+  on pages that carry it.
+- Search no longer fails to import on its own: `Mesh` is loaded lazily from `jarviscore.core`.
+- A file the coder sandbox refuses to collect (a link, a hard link, a path outside the
+  workspace) is reported in `artifacts` with `"error": "Not collected: …"` and is never read,
+  instead of disappearing from the result.
+- Claude is sent a temperature only when the call or `LLM_TEMPERATURE` set one: current Claude
+  models refuse sampling parameters, and an unset temperature was being sent as 0.7.
+- An output ceiling that fills a model's whole context window is refused with an error naming
+  `LLM_MODEL_CONTEXT_WINDOWS`, instead of leaving the agent a view of one token.
+- A tool argument typed as a list keeps its element type in the schema, and one that accepts
+  several types names each (`anyOf`).
+- A role's profile may carry a reasoning level (`kernel_role_profiles[role]["reasoning"]`),
+  sent with every call the role makes, the way it carries a model tier; a task may name its
+  own with `context["reasoning"]`.
+- **What an agent sees of its own work is sized by the model, not by fixed counts.**
+  The Kernel kept the last 10 exchanges and 120,000 characters of earlier results in
+  view whatever the model's context held, replaced an earlier result with a pointer
+  past that, and kept only the last 10 results readable. A step that read 100,000
+  characters of records lost them from view on a model with room for a million
+  tokens and read them again. Now everything a step has done stays in view, whole,
+  while it fits three quarters of the model's context window after its output
+  allowance. The window is declared per model with `LLM_MODEL_CONTEXT_WINDOWS`
+  (`LLM_DEFAULT_CONTEXT_WINDOW`, 128,000, for an undeclared model). Past it the
+  oldest whole turns leave until half the room is free, the agent is told a turn or
+  two before, and nothing in view is replaced by a pointer. Earlier results stay
+  readable with `read_turn_result` by total size alone.
+  `SUBAGENT_TURN_RESULT_WINDOW` and `SUBAGENT_THREAD_RESULT_BUDGET` no longer apply, and a
+  warning names them when they are still set. A turn's prompt can now be much larger than
+  before on a model with a large window (up to three quarters of it): set
+  `LLM_MODEL_CONTEXT_WINDOWS` to the window you want to pay for.
+- **A call repeated in one reply runs once**, and the same reply's parallel calls
+  count as one turn.
+- **A chat surface chooses what it shows of the feed by kind** (`ChatSurface.show_item`). The
+  conversation passes each feed line's `FeedItem`, whose `kind` is the room event type or
+  `progress`; the default calls `say` as before, and a surface may return `""` to post nothing.
+  The hello a room posts on a new surface goes through it as `surface.connected`. (#291)
+
+### Fixed
+
+- **`google_drive_get_document` reads every tab.** A document with tabs came back as its first
+  tab, reported as the whole document. The first tab is still returned by default, with `tabs`
+  (each tab's id, title and size) and a `note` naming what was left out; `tab=<title or id>`
+  reads another and `tab="all"` reads every one. Tables, tables of contents, rich links and
+  person chips are read. (#301)
+- **The trace scrubber masks credentials under quoted keys** (JSON text, and JSON held in a
+  string), adds `client_secret` and `private_key`, and masks credentials known by their shape
+  wherever they sit: PEM private keys, JWTs and common provider prefixes. (#302)
+- **An atom's "already ran" record is kept inside its workflow.** It was keyed by the atom and
+  its idempotency fields alone, so a later, separate request for the same write was told it had
+  already run. Retries within a workflow are still recognised; records written before the
+  upgrade are under the old key, so one retry that straddles it could repeat a write. (#305)
+
+- **`LLM_TIMEOUT` bounds Gemini and Vertex AI calls.** The google-genai clients were
+  built without a timeout and waited for a response with no limit.
+
+- **Standalone internet search imports.** Importing `InternetSearch` before the
+  Mesh or Kernel no longer enters a circular import through the default
+  researcher. Core helpers no longer eagerly load the Mesh; the public `Mesh`
+  and `MeshMode` exports remain available on first access.
+
+---
+
+<div class="changelog-release" markdown>
+
+## 3.0.1 <span class="changelog-date">2026-10-27</span>
+
+<div class="changelog-meta" markdown>
+<a class="changelog-release-link" href="https://github.com/Prescott-Data/jarviscore-framework/releases/tag/v3.0.1" target="_blank" rel="noopener noreferrer">View release on GitHub →</a>
+</div>
+
+Needs Nexus 0.7.1 or later for your own systems (`api_base_url`); the bundled compose file uses it.
+
+### Fixed
+
+- **Room work plans in a third of the time.** The room's rules for taking work back are now a planning brief instead of part of the request, so they no longer become obligations every plan had to repair. The planner is told that work done for a person runs with their own accounts, so plans no longer add steps to find that account, and the plan audit no longer rejects them for it. In our live runs a one-step request in a room went from 30–160 s of planning (5–8 model calls) to about 10 s (3 calls).
+
+- **Action approvals in rooms.** An integration action that needs approval now appears in the room's thread with **Approve** and **Decline**, held to the approval rules and scopes. Before, the step waited with nothing to approve. Surfaces can override `ChatSurface.show_approval`; the default posts a message. See [Chat Surfaces](guides/chat-surfaces.md#what-a-surface-implements).
+- **Rooms ask for a missing account.** When room work needs a system the person who asked has not connected, that person is asked privately to connect it (`ChatSurface.show_connect`, a Nexus consent link), and the work goes on once they have. Before, the step waited with no one told.
+- **Room work in connected systems.** Asking a room's agents to act in a system (approve a claim, send a message) no longer has to produce a file to be planned.
+- **A person's evidence includes what was refused before anyone was asked.** `jarviscore evidence` and `people.account` now list an action the policy refused when it was previewed (a payment to an account not on record, say), marked as previewed, and count it as refused.
+- **A room says where finished work was done.** Work done in a connected system reads "the agents finished (completed) in Claims Hub", not "with no changes to the files"; the `ask.finished` event lists its `systems`.
+- **A policy refusal says it was the policy.** `PolicyDenied` and a missing-scope refusal now read "Your organisation's policy refused this call, so nothing was sent: …" and name the system that never received it, so agents stop reporting a refusal as the provider's.
+- **Work results reach people without runtime receipt ids**, including ones written in Markdown.
+- **A room says why work did not finish.** The result of failed work now carries its reason (still shown only to its asker when it used their private access).
+- **No agent waits on a room's agent.** Other agents could ask a room's agent directly (`ask_capability`); it never answers peer requests, so the asker waited out the whole timeout (5 minutes). It is no longer offered as a peer, as it already was not for planning.
+- **The room agent starts work only in the room.** It no longer has the peer tools (`ask_peer`, `ask_capability`), which did work out of the room's sight and held the turn until the peer answered.
+- **Your own systems through Nexus.** A provider registered in Nexus with an `api_base_url` (an in-house claims or ERP system) can now be called on that host. Before, only hosts in the shipped catalogue were accepted, so its credential was refused everywhere.
+- **Replay asks the model exactly what the run asked.** A replay now starts where the run's loop started (a resumed run from its checkpoint, after the approved action), offers the tools the run was offered, and keeps a gate's own model calls (the effect reviewer's) with the gate. Before, a run that waited for an approval, or ran with memory or a coder's integrations, replayed its decisions but asked the model differently, and a gate's model answer could be handed to the agent. In our live claims runs, model requests identical to the record went from none to all (14 of 14).
+- **The model no longer sees runtime plumbing.** `_nexus_connection_id`, `_nexus_provider`, `_resume` and `_new_execution_epoch` are left out of the agent's input context; code reads them as before.
+- **Clearer evidence output.** `jarviscore verify` says "(1 refused before approval)" rather than "(0 refused, 1 refused before approval)"; `jarviscore evidence` names the effect and integration of a call refused for a missing scope, and shows `agent=-` for room runs. A step paused for a person is logged as paused, not as an error.
+- **Rooms name people, not their keys.** Results and replies say "Erin Walsh does not hold claims.approve", not "acme/erin", and drop receipt ids cited without their `tool:` prefix.
+- **A missing model provider says what to set.** With none configured, a call fails with "No LLM provider is configured…" and the settings to add, instead of "All LLM providers failed. Last error: None".
+
+</div>
+
+<div class="changelog-release" markdown>
+
+## 3.0.0 <span class="changelog-date">2026-10-26</span>
+
+### Added
+
+- **Control before every effect.** Every provider call, sandboxed program, host
+  command, artifact, workspace change, memory, peer message, step result and
+  browser request is decided on before it happens and recorded.
+  `CONTROL_MODE=report` (the default) records; `strict` refuses what policy does
+  not allow, and anything whose decision cannot be recorded. A control policy
+  file (`CONTROL_POLICY_PATH`) adds deployment rules, approval rules, grounding
+  and scopes. `jarviscore policy check | review | scopes` validates a policy, lists
+  what strict mode would refuse, and shows who may do what.
+  See [Turning On Control](guides/control-policy.md).
+- **Integrations are held to what their code sends.** Each integration's
+  operations are read from its source (914 of 1,186 shipped ones fully verified),
+  and code the model writes may only mutate a provider through operations its
+  own code verifiably sends.
+- **Approvals the institution decides.** `approvals:` rules set which actions need
+  a person, which roles may approve, maker-checker, and how strongly the approver
+  must be identified (`sign_assertion` for approvals signed by your backend). An
+  approved action runs at most once; one interrupted mid-run is left
+  `OUTCOME_UNKNOWN` for a person to reconcile. Payments to Stripe, Adyen, Mollie,
+  GoCardless, Checkout.com and PayPal carry an idempotency key.
+- **Grounding.** `grounding:` rules require a payment's account and amount (or any
+  field) to come from records the runtime itself read, so an instruction planted
+  in a document cannot redirect it. Live red team, strict mode: 0 of 14 attacks
+  succeeded. See [Grounding](concepts/control-and-evidence.md#grounding).
+- **Agents that act for your users.** `on_behalf_of=OnBehalfOf.of(tenant, user)`
+  on `run_task`, `execute_goal`, `submit_goal`, `workflow` and
+  `create_chat_router`: the work uses that user's own credentials (Nexus 0.7
+  releases a credential only to work for its owner, never falling back to
+  another), within what they delegated (a mandate), on any node, and every record
+  names them. `mesh.connect` starts a user's consent.
+  See [Agents That Act for Your Users](guides/acting-for-your-users.md).
+- **Your organisation's scopes.** A `scopes:` section says which operations need
+  which scope (approve claims, read financial reports, file a SAR), with limits
+  checked on the outgoing request; your application says what each person holds.
+  A request beyond them is refused, in report mode too, and the agent is told
+  what is out of reach. `approved_by` requires an approver holding a scope within
+  its limit. See [the guide](guides/acting-for-your-users.md#4-hold-them-to-your-organisations-scopes).
+- **A verifiable journal.** Decisions and effects are written as hash-linked
+  events; `jarviscore verify` checks a journal (or a copy) offline. `jarviscore
+  evidence acme/u_1` lists what agents did for a person or tenant, `--export`
+  hands it to their auditor (`verify --export`), and `--erase` removes a person's
+  replay content while the journal still verifies. Records hold methods, hosts,
+  paths and decisions, never bodies or credentials.
+- **Replay.** `jarviscore replay` re-runs a recorded agent run from its record,
+  every model call and tool answered from it, so nothing is called and nothing
+  acts, and reports whether the agent made the same decisions.
+  `JOURNAL_CAPTURE` and `JOURNAL_CONTENT_DAYS` (30) control what is kept.
+  See [Replay](concepts/control-and-evidence.md#replay).
+- **`claims/`**: each control and evidence claim with its scope, assumptions and
+  the tests behind it; a claim citing a missing test fails the build.
+
+### Changed
+
+- **Report mode refuses what a person may not do.** Requests beyond a person's
+  scopes or mandate are refused whatever the mode (except `off`); everything else
+  is still only recorded in report mode.
+- **Faster startup and calls.** `import jarviscore` takes about 0.13 s instead of
+  3 s, and each sandboxed run starts about 3 s sooner (a live coder step: median
+  8.9 s to 7.45 s). Provider calls reuse their connection
+  (`NEXUS_KEEPALIVE_SECONDS`): about 500 ms to 90 ms per call on HTTPS.
+- **Square integrations use a stable idempotency key**, so a retried payment is
+  not a new payment.
+
+### Fixed
+
+- **Agents report what their actions did.** An answer written after the budget ran
+  out, or after an approval, now rests on the run's record: a browser action's
+  result says what the form submitted and exactly what left the browser, and an
+  approval shows the values a form will submit.
+- **Repairing an integration that acts on the world no longer performs it**
+  (`ATOM_REPAIR_WOULD_ACT`).
+- **The coder sees every integration's real arguments**, and nobody is asked to
+  approve a call that is missing one (`ATOM_PARAMETERS_INVALID`). On a live payment
+  task: reaching approval 19/20 to 20/20, median 19.4 s to 8.7 s, input tokens
+  24.7k to 11.4k.
+
+### Removed
+
+- `CoderSandbox._execute_local`, unused, which gave generated code an undecided
+  `nexus_call`.
+
+### Upgrading from 2.4
+
+1. **Nothing is refused until you configure it.** Report mode (the default)
+   decides and records; it refuses only beyond a person's scopes or mandate,
+   which you set. Adopt strict mode with
+   [Turning On Control](guides/control-policy.md).
+2. **The journal is on by default** (`JOURNAL_DIR=.jarviscore/journal`), with
+   replay content (`JOURNAL_CAPTURE=full`) kept 30 days. Point it at durable
+   storage, or set `JOURNAL_CAPTURE=digests`, or `JOURNAL_DIR=off`.
+3. **Local Nexus:** `jarviscore nexus up` now runs v0.7.0. Set
+   `NEXUS_SUBJECT_BINDING=required` when agents act for your users.
+
+## 2.4.1 <span class="changelog-date">2026-10-24</span>
+
+### Fixed
+
+- **An approval covers only the arguments the person saw.** A consequential
+  action's approval was looked up by its operation identity (the atom and its
+  idempotency fields), and the action then ran with whatever arguments the agent
+  passed. After a person approved "pay invoice INV-1, 10 to account A", a call
+  for INV-1 with another amount or account ran under that approval. 20 of the 155
+  shipped integrations that require approval take arguments outside their
+  identity (for example `cc` on `msgraph_send_email`, `from_email` on
+  `sendgrid_send_email`, `visibility` on `linkedin_create_post`). An approval is
+  now bound to every argument (for browser actions, to the element and values
+  touched), and different arguments ask the person again. An operation that has
+  already run still returns its recorded outcome, so it is never run twice.
+- **The first decision on an action stands.** `Mesh.resolve_hitl` checked that
+  an action was undecided and then wrote the decision, so an approval and a
+  refusal sent together could both pass the check and the last one won. The
+  decision is now written atomically (`resolve_hitl_action_once`); the later one
+  gets `ValueError`.
+
+## 2.4.0 <span class="changelog-date">2026-10-24</span>
+
+### Changed
+
+- **Agents start in a fraction of the time.** Opening the function registry
+  executed all 1,229 shipped atom modules to hold callables nothing asked for,
+  and merging the catalogue parsed every atom's contract twice even when the
+  stored source was the shipped source. A warm start spent 5 to 6 seconds
+  there and a cold one 4 to 14, before any work began. Callables now compile
+  on first `get_function()`, an atom identical to the shipped one is skipped
+  by hash, and each atom is parsed once. Warm registry open drops to about
+  0.25 s and a cold seed to about 2 s, with identical registry contents.
+- **LLM calls keep their connection.** The provider SDKs closed idle
+  connections after 5 s, shorter than the tool work between agent turns, so
+  most calls paid a new TCP and TLS handshake (about a second to a distant
+  region), and promotion and vLLM calls opened a new session every time.
+  Idle connections are now kept for `LLM_KEEPALIVE_SECONDS` (default 120),
+  promotion and vLLM calls reuse one session per event loop, and an agent
+  opens its primary provider's connection while it starts (`LLM_PREWARM`).
+  Measured against Azure: a call after an idle gap went from 2.9–3.2 s to
+  1.1–1.2 s, and an agent's first call from 2.9 s to 2.0 s.
+- **The observability guide says what a trace is.** It described the
+  per-step trace as suitable for replay and audit retention. It is a
+  debugging record: LLM prompts and responses are previews, tool results are
+  cut to 2,000 characters, routing, planning and evaluation calls are not yet
+  traced, entries expire after seven days, and writes are best effort. The
+  guide, the memory concept page and the tracer docstrings now say so, and
+  the event table lists the fields the runtime writes.
+
+- **Agent turns carry only what the agent can use.** A working turn sent
+  19-29 tool schemas, each repeating a long note description, peer tools with
+  no peers present, memory and workflow tools with nothing behind them, an
+  echo tool that made the model write its answer twice, internal routing data,
+  per-turn counters and a reasoning scaffold the model wrote out every call.
+  Each is now offered only where it can act, and independent tool calls in one
+  reply all run in the same turn. On a three-lookup support task: 5 calls and
+  ~17k input tokens became 3 calls and ~5k, with output tokens cut by more than
+  half.
+- **Tool programs.** A sub-agent's own tools can be called from a Python
+  program in the Kernel's sandbox (`run_tool_program`), so paging, filtering
+  and totals happen in code and only the result reaches the model. Every call
+  still runs through the agent's hooks and leaves a receipt. On an
+  accounts-receivable task over 3,600 invoices, JarvisCore answered correctly
+  for $0.024 in 21 s; LangGraph, CrewAI and Hermes, on the same model, spent
+  $0.18-0.46 and 32-111 s and got it wrong.
+- **The router answers tasks that need no role.** Summarising or rewording what
+  the task gives is answered in the routing call (one model call instead of
+  two), on the model the communicator would use. Calculations still go to the
+  coder. `KERNEL_ROUTER_MAY_ANSWER=false` turns it off.
+- **Each turn's prompt extends the last one, so providers serve it from
+  cache.** Tool definitions stay fixed for a run and the task leads the
+  conversation. What the runtime tells the agent (the date, the budget at the
+  start and again once a quarter remains, a warning before exchanges leave
+  view) is said once and stays where it was said. Notes, receipts and recent
+  actions are listed only for calls that have left view, exchanges leave view
+  five at a time, and the run's workflow id no longer leads the task. On
+  Azure, a prompt that strictly extends the last was served 9.1k of 9.2k
+  tokens from cache; one whose closing message was replaced, 5.4k of 9.1k.
+- **Notes when they are needed.** The agent is asked to note what it will
+  still need when exchanges are about to leave view, instead of on every
+  call; output tokens on a support ticket fell from ~550 to ~300.
+- **Receipts stay out of the answer.** `done` says receipts are cited in
+  `result` as `tool_receipt_id`, never in the summary; replies to customers
+  had carried receipt ids in their prose.
+- Measured head to head (same model, three interleaved rounds), against the
+  release before these turn changes: support lookups 1.8x cheaper, compute
+  1.7x, research 1.3x, five recurring tickets 2.2x (and 1.5x faster), with
+  26-78% of input now cached where none was. Against LangGraph and CrewAI,
+  JarvisCore is 2-3x cheaper on a 360-invoice ledger and 26x on 3,600
+  invoices, where it alone answered correctly; on small tool tasks it still
+  costs 1.2-3.6x more.
+
+### Added
+
+- `UnifiedLLMClient.close()` and `PromoLLMClient.close()` release the
+  client's connections; `AutoAgent.teardown()` calls it. The `Profile`
+  teardown example already called `llm.close()`, which did not exist.
+
+### Fixed
+
+- **`jarviscore inspect` shows each tool call's arguments.** The kernel's
+  tracer records them as `args` and the timeline read only `params`, so every
+  tool call in a real run printed without them.
+
+</div>
+
+<div class="changelog-release" markdown>
+
+## 2.3.1 <span class="changelog-date">2026-10-23</span>
+
+### Fixed
+
+- **A goal returns what it delivered.** `Mesh.execute_goal()` and
+  `resume_goal()` now return `output` (the final step's delivered work) and
+  `evidence` (every step's tool observations), as `run_task()` does, and
+  `waiting` (the step paused for a person, with why). Before, callers had to
+  dig them out of `steps`. A failed goal also carries `error`, the failing
+  step's own reason.
+- **A result is checked against its declared contract before it is accepted.**
+  `output_schema` shaped the `done` call but its validators were never run, so
+  a result that broke a rule the JSON schema cannot express (a reproduction
+  needs a failing run) either passed or failed the whole step. `done` is now
+  refused with the rules that failed, and the agent fixes the result in its
+  next turn. An agent that says it could not finish (`complete: false`) is not
+  held to the contract.
+- **The room agent's replies are written for people.** A reply could end with
+  a runtime receipt id ("Tool receipt: tool:room-…:1"); the agent is told not
+  to, and any that slips through is removed before the reply is posted.
+- **Files the agents write under `output/` reach the room.** In a room or any
+  bound workspace, the sandbox put its own scratch folder at `output/` and the
+  change collector skipped every folder of that name, so a PDF an agent made was
+  reported done but never proposed. The runtime's folder is `.jarviscore/output`
+  again, `output/` is the project's own, and a write left out of a step's change
+  is logged.
+- **New work goes in a new file; a revision edits what it revises.** Agents were
+  told only to change "the room's files", so a new topic overwrote whatever file
+  was there. They are now told to put new work in a new file, and a revision is
+  given the files and text of the attempt it redoes.
+- **One version of a piece of work lands.** Two people giving the same feedback
+  started two revisions, and the later one could be accepted over the team's
+  choice. A revision is now reserved before it starts, so feedback given at the
+  same moment is kept for it rather than starting another. Accepting a version
+  replaces what it revised, closes the other versions of that line of work
+  (and revisions built on them), and stops work still making one; decisions on
+  one line of work are made one at a time, and a version built on one the team
+  did not take cannot be accepted. Work that finishes after that files nothing
+  (`superseded`). Revisions of held work stay held.
+- **Nothing anyone adds to running work is lost.** The room agent gains
+  `update_work`: an addition or correction to work in progress, or feedback on a
+  proposal already being redone, is kept (`ask.queued`), and when the work ends
+  one follow-up takes up every addition from its result, in the same thread.
+- **A failed goal names the step that failed**, not a step blocked behind it.
+- **The room agent knows what is running and how work ended.** Its brief lists
+  running work, additions waiting, and recent results (including work that
+  changed no files), and it answers questions and agreement itself instead of
+  starting new work. `ask_agents` and `room.ask` take a short `title`; a
+  proposal is no longer titled with the whole request.
+- **A plan cut short says how to fix it.** When a reasoning model spent its
+  whole output allowance thinking, planning failed with token counts only; the
+  error now names `LLM_MODEL_OUTPUT_LIMITS` and the model to declare.
+
+</div>
+
+<div class="changelog-release" markdown>
 
 ## 2.3.0 <span class="changelog-date">2026-10-22</span>
 

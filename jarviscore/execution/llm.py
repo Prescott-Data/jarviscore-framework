@@ -12,6 +12,7 @@ import logging
 import random
 import re
 import time
+import weakref
 from typing import Optional, Dict, List, Any, Tuple
 from enum import Enum
 
@@ -21,7 +22,11 @@ from jarviscore.execution.governor import current_lane, process_governor, retry_
 from jarviscore.config.paths import runtime_path
 from jarviscore.promo import PROMO_MODEL
 from jarviscore.auth.spending import PersonCharge
-from jarviscore.orchestration.budget import current_workflow_budget
+from jarviscore.orchestration.budget import (
+    ProviderUnavailable,
+    current_workflow_budget,
+    is_provider_outage,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +35,8 @@ logger = logging.getLogger(__name__)
 # is bounded so serializing the evidence can never outlive the call it describes.
 _METADATA_MAX_DEPTH = 6
 _TOKEN_COUNTER = ContextManager()
+# Context taken for a model whose window nobody declared (LLM_DEFAULT_CONTEXT_WINDOW).
+UNDECLARED_CONTEXT_WINDOW = 128_000
 
 
 def _model_dump(value: Any) -> Optional[Dict[str, Any]]:
@@ -46,10 +53,12 @@ def _model_dump(value: Any) -> Optional[Dict[str, Any]]:
 
 def _metadata_value(value: Any, _depth: int = 0, _seen: frozenset = frozenset()) -> Any:
     """Serialize selected SDK completion fields, not the full provider response."""
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
+    # Enums first: SDK enums such as google-genai's FinishReason are str-enums, and str()
+    # of one is "FinishReason.STOP", not its value.
     if isinstance(value, Enum):
         return _metadata_value(value.value, _depth, _seen)
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
     if _depth >= _METADATA_MAX_DEPTH or id(value) in _seen:
         return repr(value)
     seen = _seen | {id(value)}
@@ -139,11 +148,20 @@ except ImportError:
     logger.debug("Azure OpenAI SDK not available (pip install openai)")
 
 try:
-    from anthropic import Anthropic
+    from anthropic import Anthropic, DefaultHttpxClient as AnthropicHttpxClient
     CLAUDE_AVAILABLE = True
 except ImportError:
     CLAUDE_AVAILABLE = False
     logger.debug("Claude SDK not available (pip install anthropic)")
+
+
+def _connection_limits(config: Dict[str, Any]) -> httpx.Limits:
+    """The provider SDKs' pool limits, with idle connections kept for the next call."""
+    return httpx.Limits(
+        max_connections=1000,
+        max_keepalive_connections=100,
+        keepalive_expiry=float(config.get("llm_keepalive_seconds", 120.0)),
+    )
 
 
 @functools.lru_cache(maxsize=None)
@@ -270,9 +288,16 @@ class UnifiedLLMClient:
         self.vllm_endpoint = None
         self.promo_client = None
         self.azure_client = None
+        self._azure_http = None
         self.gemini_client = None
         self.vertex_ai_client = None
         self.claude_client = None
+        # One vLLM session per event loop (see _vllm_session): a session per
+        # call paid a handshake on every completion, and a session is bound to its loop.
+        self._vllm_sessions: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, aiohttp.ClientSession]" = (
+            weakref.WeakKeyDictionary()
+        )
+        self._warm_task: Optional[asyncio.Task] = None
 
         # Provider order (tries in this sequence)
         self.provider_order = []
@@ -313,6 +338,82 @@ class UnifiedLLMClient:
         }.get(provider)
         return f"{provider.value}:{served or 'default'}"
 
+    def _vllm_session(self) -> aiohttp.ClientSession:
+        loop = asyncio.get_running_loop()
+        sessions = getattr(self, "_vllm_sessions", None)
+        if sessions is None:
+            sessions = self._vllm_sessions = weakref.WeakKeyDictionary()
+        session = sessions.get(loop)
+        if session is None or session.closed:
+            session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=self.config.get('llm_timeout', 120)),
+                connector=aiohttp.TCPConnector(
+                    keepalive_timeout=float(self.config.get("llm_keepalive_seconds", 120.0))
+                ),
+            )
+            sessions[loop] = session
+        return session
+
+    def start_warming(self) -> None:
+        """Open the primary provider's connection in the background.
+
+        The first completion otherwise pays the TCP + TLS handshake (about a
+        second to a distant region). Nothing is sent but a bare request to the
+        provider's own host, and a failure only means the first call connects.
+        """
+        if not self.config.get("llm_prewarm", True) or getattr(self, "_warm_task", None):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._warm_task = loop.create_task(self._warm())
+
+    async def _warm(self) -> None:
+        primary = (getattr(self, "provider_order", None) or [None])[0]
+        azure_http = getattr(self, "_azure_http", None)
+        promo = getattr(self, "promo_client", None)
+        if primary == LLMProvider.AZURE and azure_http is not None:
+            base = httpx.URL(str(self.azure_client.base_url))
+            opening = azure_http.head(f"{base.scheme}://{base.netloc.decode()}/")
+        elif primary == LLMProvider.PROMO and promo is not None:
+            opening = promo.warm()
+        else:
+            return
+        try:
+            await asyncio.wait_for(
+                opening, timeout=float(self.config.get("llm_connect_timeout", 10.0))
+            )
+        except Exception as exc:  # noqa: BLE001 - warming is an optimisation, never a failure
+            logger.debug("LLM connection warm-up skipped: %s", exc)
+
+    async def close(self) -> None:
+        """Release the connections this client holds on the running event loop.
+
+        Called from agent teardown; the client is not used after it.
+        """
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        warm_task = getattr(self, "_warm_task", None)
+        if warm_task is not None and not warm_task.done():
+            warm_task.cancel()
+            if loop is not None and warm_task.get_loop() is loop:
+                # Before Python 3.12 a cancelled wait_for takes a few more turns of
+                # the loop to finish; nothing of a closed client is left pending.
+                await asyncio.wait({warm_task}, timeout=1.0)
+        sessions = getattr(self, "_vllm_sessions", None) or {}
+        session = sessions.pop(loop, None) if loop is not None else None
+        if session is not None and not session.closed:
+            await session.close()
+        if getattr(self, "promo_client", None) is not None:
+            await self.promo_client.close()
+        if getattr(self, "azure_client", None) is not None:
+            await self.azure_client.close()
+        if getattr(self, "claude_client", None) is not None:
+            self.claude_client.close()
+
 
     def _setup_providers(self):
         """Auto-detect and setup available LLM providers."""
@@ -328,6 +429,7 @@ class UnifiedLLMClient:
                 token=promo_token,
                 timeout=self.config.get("llm_timeout", 120),
                 artifact_dir=self.config.get("promo_raw_artifact_dir", runtime_path("traces", "promo_calls")),
+                keepalive_seconds=float(self.config.get("llm_keepalive_seconds", 120.0)),
             )
             self.provider_order.append(LLMProvider.PROMO)
             logger.info("✓ JarvisCore promotional LLM access configured")
@@ -339,6 +441,10 @@ class UnifiedLLMClient:
 
             if azure_key and azure_endpoint:
                 try:
+                    self._azure_http = DefaultAsyncHttpxClient(
+                        limits=_connection_limits(self.config),
+                        event_hooks={"response": [self._observe_azure_response]},
+                    )
                     self.azure_client = AsyncAzureOpenAI(
                         api_key=azure_key,
                         azure_endpoint=azure_endpoint,
@@ -349,9 +455,7 @@ class UnifiedLLMClient:
                             self.config.get('llm_timeout', 120),
                             connect=float(self.config.get('llm_connect_timeout', 10.0)),
                         ),
-                        http_client=DefaultAsyncHttpxClient(
-                            event_hooks={"response": [self._observe_azure_response]}
-                        ),
+                        http_client=self._azure_http,
                     )
                     self.provider_order.append(LLMProvider.AZURE)
                     logger.info(f"✓ Azure OpenAI provider available (primary): {azure_endpoint}")
@@ -364,14 +468,16 @@ class UnifiedLLMClient:
             claude_endpoint = self.config.get('claude_endpoint')
             if claude_key:
                 try:
+                    claude_http = AnthropicHttpxClient(limits=_connection_limits(self.config))
                     if claude_endpoint:
                         self.claude_client = Anthropic(
                             api_key=claude_key,
-                            base_url=claude_endpoint
+                            base_url=claude_endpoint,
+                            http_client=claude_http,
                         )
                         logger.info(f"✓ Claude provider available (fallback): {claude_endpoint}")
                     else:
-                        self.claude_client = Anthropic(api_key=claude_key)
+                        self.claude_client = Anthropic(api_key=claude_key, http_client=claude_http)
                         logger.info("✓ Claude provider available (fallback)")
                     self.provider_order.append(LLMProvider.CLAUDE)
                 except Exception as e:
@@ -389,7 +495,9 @@ class UnifiedLLMClient:
             gemini_key = self.config.get('gemini_api_key')
             if gemini_key:
                 try:
-                    self.gemini_client = genai.Client(api_key=gemini_key)
+                    self.gemini_client = genai.Client(
+                        api_key=gemini_key, http_options=self._google_http_options()
+                    )
                     self.gemini_model = self.config.get('gemini_model', 'gemini-2.0-flash')
                     self.provider_order.append(LLMProvider.GEMINI)
                     logger.info(f"✓ Gemini provider available: {self.gemini_model}")
@@ -406,6 +514,7 @@ class UnifiedLLMClient:
                         vertexai=True,
                         project=vertex_project,
                         location=self.config.get('vertex_ai_location', 'us-central1'),
+                        http_options=self._google_http_options(),
                     )
                     self.vertex_ai_model = self.config.get('vertex_ai_model', 'gemini-2.5-flash')
                     self.provider_order.append(LLMProvider.VERTEX_AI)
@@ -460,6 +569,23 @@ class UnifiedLLMClient:
             or None
         )
 
+    def _reasoning_level(self, model: Optional[str], requested: Optional[str] = None) -> Optional[str]:
+        """How long this call reasons: the call's own level, else the model's declared one.
+
+        Only a model declared in LLM_MODEL_REASONING_LEVELS takes a level: a model that does
+        not would refuse the request, so a level asked of it is left out and logged once."""
+        declared = self.config.get("llm_model_reasoning_levels") or {}
+        if (model or "") not in declared:
+            if requested:
+                noted = self.__dict__.setdefault("_undeclared_reasoning", set())
+                if model not in noted:
+                    noted.add(model)
+                    logger.info("Reasoning level %r not sent to %s: it is not declared in "
+                                "LLM_MODEL_REASONING_LEVELS", requested, model)
+            return None
+        level = requested or declared[model or ""]
+        return str(level).lower() if level else None
+
     def carries_native_tools(self, model: Optional[str] = None) -> bool:
         """Whether every provider this call could fall back to carries native tool calls.
 
@@ -502,11 +628,33 @@ class UnifiedLLMClient:
         declared = (self.config.get("llm_model_output_limits") or {}).get(model)
         return int(declared or self.config.get("llm_default_max_tokens", 4000))
 
+    def context_window(self, model: Optional[str] = None) -> int:
+        """Tokens the model serving this call can take in: its declared context window.
+
+        A property of the model, declared like its output ceiling
+        (``LLM_MODEL_CONTEXT_WINDOWS``). The kernel sizes what an agent keeps in view
+        from it, so an undeclared model is given ``LLM_DEFAULT_CONTEXT_WINDOW``, a size
+        today's models all hold, rather than one it might not have.
+        """
+        if model is None:
+            provider = (getattr(self, "provider_order", None) or [None])[0]
+            model = {
+                LLMProvider.PROMO: PROMO_MODEL,
+                LLMProvider.AZURE: self.config.get("azure_deployment"),
+                LLMProvider.CLAUDE: self.config.get("claude_model"),
+                LLMProvider.GEMINI: self.config.get("gemini_model"),
+                LLMProvider.VERTEX_AI: self.config.get("vertex_ai_model"),
+                LLMProvider.VLLM: self.config.get("llm_model"),
+            }.get(provider)
+        declared = (self.config.get("llm_model_context_windows") or {}).get(model)
+        return int(declared or self.config.get(
+            "llm_default_context_window", UNDECLARED_CONTEXT_WINDOW))
+
     async def generate(
         self,
         prompt: Optional[str] = None,
         messages: Optional[List[Dict]] = None,
-        temperature: float = 0.7,
+        temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         **kwargs
     ) -> Dict[str, Any]:
@@ -516,12 +664,15 @@ class UnifiedLLMClient:
         Args:
             prompt: Text prompt (if messages not provided)
             messages: OpenAI-style message list [{"role": "user", "content": "..."}]
-            temperature: Sampling temperature (0-1)
+            temperature: Sampling temperature (0-1); the configured LLM_TEMPERATURE
+                when the call names none
             max_tokens: Maximum tokens to generate
             **kwargs: Additional provider-specific options
                 model: Override deployment name (used by kernel tier routing)
                 response_format: e.g. {"type": "json_object"} (forwarded to Azure)
                 max_completion_tokens: Alias for max_tokens (gpt-5.x naming)
+                reasoning: How long this call reasons ("low", "medium", "high");
+                    overrides the model's declared LLM_MODEL_REASONING_LEVELS entry
 
         Returns:
             {
@@ -581,6 +732,14 @@ class UnifiedLLMClient:
                 budget_account.release(reservation_id)
             raise
 
+        if temperature is None:
+            configured = self.config.get("llm_temperature")
+            # Whether anyone set one: a provider that refuses sampling parameters is sent none
+            # unless it was asked for (Claude, below).
+            kwargs.setdefault("temperature_set", configured is not None)
+            temperature = 0.7 if configured is None else float(configured)
+        else:
+            kwargs.setdefault("temperature_set", True)
         try:
             # Acquire concurrency slot before dispatching to any provider.
             # _semaphore is None when LLM_MAX_CONCURRENT=0 (unlimited).
@@ -717,10 +876,34 @@ class UnifiedLLMClient:
                         await permit.finish(failed=True)
                     raise
 
-        raise RuntimeError(
+        if not self.provider_order:
+            raise RuntimeError(
+                "No LLM provider is configured, so no model was called. Set one in the "
+                "environment or .env (AZURE_API_KEY with AZURE_ENDPOINT, CLAUDE_API_KEY, "
+                "GEMINI_API_KEY, or LLM_ENDPOINT for vLLM); `jarviscore check` "
+                "shows what is set."
+            )
+        # The provider's own error is the cause, so callers can tell an outage (retry later)
+        # from a request the provider refused. An outage is a resumable interruption.
+        message = (
             f"All LLM providers failed. Last error: {last_error}\n"
             f"Tried: {[p.value for p in self.provider_order]}"
         )
+        if is_provider_outage(last_error):
+            raise ProviderUnavailable(message) from last_error
+        raise RuntimeError(message) from last_error
+
+    def _google_http_options(self):
+        """The call timeout for the google-genai clients, which wait without limit by default.
+
+        A request the provider or the network stalls then ends as a timeout, which is an
+        outage the work resumes from, instead of holding a turn for as long as the
+        connection stays half-open.
+        """
+        from google.genai import types
+
+        # google-genai counts the timeout in milliseconds.
+        return types.HttpOptions(timeout=int(float(self.config.get("llm_timeout", 120)) * 1000))
 
     @staticmethod
     def _is_rate_limit(error: BaseException) -> bool:
@@ -765,6 +948,8 @@ class UnifiedLLMClient:
         # Explicit contract: the server alone selects the model. Anything but
         # the alias is a caller error and must fail, not be silently dropped.
         model = kwargs.pop("model", None)
+        # Its options travel as JSON: this client's bookkeeping is not the server's.
+        kwargs.pop("temperature_set", None)
         if model not in (None, PROMO_MODEL):
             raise ValueError(
                 f"Promotional access cannot request model {model!r}; the server "
@@ -798,41 +983,40 @@ class UnifiedLLMClient:
             if kwargs.get(option) is not None:
                 payload[option] = kwargs[option]
 
-        timeout = aiohttp.ClientTimeout(total=self.config.get('llm_timeout', 120))
         start_time = time.time()
 
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(endpoint, json=payload) as response:
-                if response.status != 200:
-                    error = await response.text()
-                    raise RuntimeError(f"vLLM error {response.status}: {error}")
+        session = self._vllm_session()
+        async with session.post(endpoint, json=payload) as response:
+            if response.status != 200:
+                error = await response.text()
+                raise RuntimeError(f"vLLM error {response.status}: {error}")
 
-                data = await response.json()
-                duration = time.time() - start_time
+            data = await response.json()
+            duration = time.time() - start_time
 
-                message = data['choices'][0]['message']
-                content = message.get('content')
-                usage = data.get('usage', {})
+            message = data['choices'][0]['message']
+            content = message.get('content')
+            usage = data.get('usage', {})
 
-                return {
-                    "content": content,
-                    "provider": "vllm",
-                    **_completion_fields(
-                        data['choices'][0].get("finish_reason"),
-                        usage=usage,
-                        refusal=message.get("refusal"),
-                        tool_calls=message.get("tool_calls"),
-                    ),
-                    "tool_calls": _function_calls(message.get("tool_calls")),
-                    "tokens": {
-                        "input": usage.get('prompt_tokens', 0),
-                        "output": usage.get('completion_tokens', 0),
-                        "total": usage.get('total_tokens', 0)
-                    },
-                    "cost_usd": 0.0,  # vLLM is free (local)
-                    "model": payload['model'],
-                    "duration_seconds": duration
-                }
+            return {
+                "content": content,
+                "provider": "vllm",
+                **_completion_fields(
+                    data['choices'][0].get("finish_reason"),
+                    usage=usage,
+                    refusal=message.get("refusal"),
+                    tool_calls=message.get("tool_calls"),
+                ),
+                "tool_calls": _function_calls(message.get("tool_calls")),
+                "tokens": {
+                    "input": usage.get('prompt_tokens', 0),
+                    "output": usage.get('completion_tokens', 0),
+                    "total": usage.get('total_tokens', 0)
+                },
+                "cost_usd": 0.0,  # vLLM is free (local)
+                "model": payload['model'],
+                "duration_seconds": duration
+            }
 
     # ── Azure Content Filter Mitigation ──────────────────────────────────────
     # Azure's jailbreak detector falsely flags agentic system prompts that
@@ -934,6 +1118,8 @@ class UnifiedLLMClient:
         tools = kwargs.pop('tools', None)
         tool_choice = kwargs.pop('tool_choice', None)
         parallel_tool_calls = kwargs.pop('parallel_tool_calls', None)
+        requested_reasoning = kwargs.pop('reasoning', None)
+        kwargs.pop('temperature_set', None)
 
         logger.debug("_call_azure: deployment=%s, response_format=%s", deployment, response_format)
 
@@ -964,6 +1150,12 @@ class UnifiedLLMClient:
                 call_kwargs["tool_choice"] = tool_choice
             if parallel_tool_calls is not None:
                 call_kwargs["parallel_tool_calls"] = parallel_tool_calls
+            # How long this model reasons is declared for it; undeclared, it decides. It is
+            # sent as the standard reasoning effort, which the endpoint (Azure, or a gateway
+            # fronting other providers) turns into the provider's own setting.
+            level = self._reasoning_level(deployment, requested_reasoning)
+            if level:
+                call_kwargs["reasoning_effort"] = level
 
             # chat.completions returns 400 "The requested operation is unsupported" for these.
             is_responses_only = _responses_only(deployment)
@@ -983,6 +1175,8 @@ class UnifiedLLMClient:
                         resp_kwargs["tool_choice"] = tool_choice
                     if parallel_tool_calls is not None:
                         resp_kwargs["parallel_tool_calls"] = parallel_tool_calls
+                    if level:
+                        resp_kwargs["reasoning"] = {"effort": level}
                     response = await self.azure_client.responses.create(**resp_kwargs)
                 else:
                     response = await self.azure_client.chat.completions.create(**call_kwargs)
@@ -1156,6 +1350,10 @@ class UnifiedLLMClient:
                 "max_output_tokens": max_tokens,
             },
         }
+        level = self._reasoning_level(model_name, kwargs.pop("reasoning", None))
+        if level:
+            # The call's level, else the model's declared one; undeclared, the model decides.
+            gen_kwargs["config"]["thinking_config"] = {"thinking_level": level.upper()}
         tools = kwargs.get('tools', None)
         if messages is not None and native_tools.is_openai_tools(tools):
             from google.genai import types
@@ -1171,6 +1369,7 @@ class UnifiedLLMClient:
         elif tools:
             gen_kwargs["config"]["tools"] = self._normalize_tools_for_gemini(tools)
 
+        kwargs.pop("temperature_set", None)
         response = await client.aio.models.generate_content(**gen_kwargs)
         duration = time.time() - start_time
 
@@ -1314,6 +1513,8 @@ class UnifiedLLMClient:
         tools = kwargs.pop('tools', None)
         tool_choice = kwargs.pop('tool_choice', None)
         parallel_tool_calls = kwargs.pop('parallel_tool_calls', None)
+        requested_reasoning = kwargs.pop('reasoning', None)
+        temperature_set = kwargs.pop('temperature_set', True)
         system_msg, conv_messages = native_tools.anthropic_messages(messages)
 
         model = kwargs.pop('model', None) or self.config.get('claude_model', 'claude-sonnet-4')
@@ -1323,7 +1524,6 @@ class UnifiedLLMClient:
         request_kwargs = {
             "model": model,
             "max_tokens": max_tokens,
-            "temperature": temperature,
             "messages": conv_messages
         }
         if tools:
@@ -1331,6 +1531,16 @@ class UnifiedLLMClient:
             request_kwargs["tool_choice"] = native_tools.anthropic_tool_choice(
                 tool_choice, parallel_tool_calls
             )
+
+        # Current Claude models refuse sampling parameters: a temperature is sent only when
+        # the call or LLM_TEMPERATURE set one.
+        if temperature_set:
+            request_kwargs["temperature"] = temperature
+
+        # Claude's depth of thought is its effort.
+        level = self._reasoning_level(model, requested_reasoning)
+        if level:
+            request_kwargs["output_config"] = {"effort": level}
 
         # Only add system if it exists (Claude API requires it to be string or not present)
         if system_msg:

@@ -10,6 +10,9 @@ This guide builds a multiplayer agent step by step: a launch team and its agents
 
 By the end, anyone on the team asks for work in their own words, your agents propose the change in a thread, and people review and decide there, each as themselves. You write the agents; JarvisCore provides identity, permissions, the conversation, delivery and people in the loop.
 
+!!! tip "See it finished first"
+    The [multiplayer blueprint](https://github.com/Prescott-Data/jarviscore-agents/tree/main/multiplayer) in JarvisCore Agents is a complete version of what this guide builds: a marketing team, a strategist and a writer agent in one room, running in the Desk. Its [video](https://github.com/Prescott-Data/jarviscore-agents/releases/download/v1.0.0/jarviscore-multiplayer.mp4) shows a real run.
+
 ## Before you start
 
 ```bash
@@ -251,6 +254,8 @@ Invite the bot to the channel; people mention it with what they need. Good to kn
 Sometimes the work needs a person: a figure only finance has, or sign-off before an email goes out. Nothing extra to wire:
 
 - **An agent asks for sign-off.** When an AutoAgent stops a step for a person ([HITL](hitl.md)), the step waits. The question appears in the work's thread, marked as needing sign-off. Someone says "yes, send it"; the room agent prepares the approval; they confirm; the step resumes with their answer.
+- **An action waits for approval.** When an integration's action needs a person ([who may approve](hitl.md#who-may-approve)), the exact action appears in the work's thread with **Approve** and **Decline**. Only someone the policy accepts can approve it; the step then goes on and the action runs once.
+- **The work needs someone's own account.** When the agents need a system the person who asked has not connected (through [Nexus](nexus.md)), that person alone is asked to connect it. Once they have, the work goes on.
 - **The planner routes a step to people.** Put the team on the mesh as a [human peer](human-peers.md) with the capabilities only people have:
 
     ```python

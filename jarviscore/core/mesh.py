@@ -48,7 +48,7 @@ from jarviscore.orchestration.envelopes import (
     neutral_context,
     terminal_step_status,
 )
-from jarviscore.orchestration.budget import workflow_budget_scope
+from jarviscore.orchestration.budget import is_provider_outage, workflow_budget_scope
 from jarviscore.orchestration.step_context import in_step
 from jarviscore.auth.spending import spending_scope
 from jarviscore.auth.principal import act_for
@@ -56,6 +56,14 @@ from jarviscore.kernel.state import ToolReceiptError, hydrate_receipt_evidence
 
 logger = logging.getLogger(__name__)
 
+
+
+def provider_unavailable(result: Any) -> bool:
+    """Whether a step stopped because every model provider was away (see ProviderUnavailable)."""
+    if not isinstance(result, dict):
+        return False
+    meta = result.get("yield_metadata") or {}
+    return "PROVIDER_UNAVAILABLE" in (result.get("typed_outcome"), meta.get("typed_outcome"))
 
 class MeshMode:  # noqa: N801 (kept as deprecated shim — do not use in new code)
     """
@@ -614,6 +622,7 @@ class Mesh:
         workflow_id: str,
         steps: List[Dict[str, Any]],
         timeout_per_step: Optional[float] = None,
+        on_behalf_of: Any = None,
     ) -> List[Dict[str, Any]]:
         """
         Execute a multi-step workflow.
@@ -670,9 +679,13 @@ class Mesh:
         self._logger.info("Executing workflow: %s (%d steps)", workflow_id, len(steps))
         from jarviscore.core.envelope import caller_view
 
-        results = await self._workflow_engine.execute(
-            workflow_id, steps, timeout_per_step=timeout_per_step
-        )
+        from jarviscore.auth.principal import act_for
+
+        # Steps run in this process, in tasks that inherit whom the work is for.
+        with act_for(on_behalf_of):
+            results = await self._workflow_engine.execute(
+                workflow_id, steps, timeout_per_step=timeout_per_step
+            )
         return [caller_view(item) for item in results] if isinstance(results, list) else results
 
     async def execute_goal(
@@ -683,11 +696,16 @@ class Mesh:
         context: Optional[Dict[str, Any]] = None,
         timeout: Optional[float] = None,
         plan_template: Optional[Dict[str, Any]] = None,
+        on_behalf_of: Any = None,
     ) -> Dict[str, Any]:
-        """Compile one source goal (or publish a validated template) and observe peer claims."""
+        """Compile one source goal (or publish a validated template) and observe peer claims.
+
+        ``on_behalf_of`` (an ``OnBehalfOf``, ``Person`` or person key) is whom every
+        step works for and what they delegated; see ``submit_goal``.
+        """
         identity = await self.submit_goal(
             goal, workflow_id=workflow_id, context=context, timeout=timeout,
-            plan_template=plan_template,
+            plan_template=plan_template, on_behalf_of=on_behalf_of,
         )
         self._driving[identity] = self._driving.get(identity, 0) + 1
         try:
@@ -710,6 +728,9 @@ class Mesh:
                         "revision": 0,
                         "result_summary": "",
                         "steps": [],
+                        "output": None,
+                        "evidence": [],
+                        "waiting": None,
                     }
                 raise RuntimeError(f"Workflow {identity!r} was not published before timeout")
             return await self._wait_for_workflow_terminal(identity, definition, timeout)
@@ -747,8 +768,12 @@ class Mesh:
         context: Optional[Dict[str, Any]] = None,
         timeout: Optional[float] = None,
         plan_template: Optional[Dict[str, Any]] = None,
+        on_behalf_of: Any = None,
     ) -> str:
         """Register a goal for the mesh planner and return without waiting.
+
+        ``on_behalf_of`` is registered with the goal, so every step and peer on any
+        node works for that person, with their credentials, within their mandate.
 
         A valid ``plan_template`` is published as the DAG without a planning
         call; an invalid one is recorded and the goal is planned instead. The
@@ -764,6 +789,7 @@ class Mesh:
         source = (goal or "").strip()
         if not source:
             raise ValueError("A mesh goal cannot be empty.")
+        context = _with_principal(context, on_behalf_of)
         identity = workflow_id or f"wf-{uuid4().hex[:12]}"
         public_context = neutral_context(context)
         public_context = await self._prepare_workspace_source(
@@ -1038,7 +1064,11 @@ class Mesh:
                 **dict(self.config.get("workspace_snapshot_limits") or {})
             )
             adapter = GitHubRepositorySource(
-                proxy.make_nexus_call_fn(proxy, handle), store, limits=limits
+                proxy.make_nexus_call_fn(proxy, handle, {
+                    "atom": "workspace.github_source", "effect": "read", "code_origin": "runtime",
+                }),
+                store,
+                limits=limits,
             )
         if adapter is None:
             raise ValueError(f"No workspace source adapter for {source.provider!r}")
@@ -1223,6 +1253,9 @@ class Mesh:
                 for workflow_id in self._redis_store.get_pending_workflow_goals():
                     if self._redis_store.get_workflow_definition(workflow_id) is not None:
                         continue
+                    waiting = self._redis_store.get_workflow_planning_status(workflow_id) or {}
+                    if float(waiting.get("not_before") or 0) > time.time():
+                        continue  # Waiting out a model provider outage.
                     if not self._redis_store.claim_workflow_planning(
                         workflow_id, self._node_id, lease_seconds
                     ):
@@ -1242,10 +1275,10 @@ class Mesh:
                             response_capability=self.config.get(
                                 "mesh_response_capability"
                             ),
-                            planning_brief=self.config.get("mesh_planning_brief"),
+                            planning_brief=self._planning_brief(source.get("context")),
                         )
                         # Planning is model use for the person the goal is for, too.
-                        with act_for(self._acting_for(source)), spending_scope(self._redis_store), \
+                        with act_for(self._acting_for(source), self._mandate(source), self._scopes(source)), spending_scope(self._redis_store), \
                                 workflow_budget_scope(
                             self._redis_store,
                             workflow_id,
@@ -1271,12 +1304,26 @@ class Mesh:
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
-                        self._redis_store.save_workflow_planning_status(
-                            workflow_id,
-                            "failed",
-                            planner_id=self._node_id,
-                            error=f"{type(exc).__name__}: {exc}",
-                        )
+                        if is_provider_outage(exc):
+                            # Nothing is wrong with the goal: plan it when the provider is back.
+                            prior = self._redis_store.get_workflow_planning_status(
+                                workflow_id) or {}
+                            outages = int(prior.get("provider_outages") or 0) + 1
+                            self._redis_store.save_workflow_planning_status(
+                                workflow_id,
+                                "waiting_for_provider",
+                                planner_id=self._node_id,
+                                error=f"{type(exc).__name__}: {exc}",
+                                not_before=time.time() + min(900.0, 60.0 * 2 ** (outages - 1)),
+                                provider_outages=outages,
+                            )
+                        else:
+                            self._redis_store.save_workflow_planning_status(
+                                workflow_id,
+                                "failed",
+                                planner_id=self._node_id,
+                                error=f"{type(exc).__name__}: {exc}",
+                            )
                     finally:
                         self._redis_store.release_workflow_planning(
                             workflow_id, self._node_id
@@ -1287,6 +1334,14 @@ class Mesh:
             except Exception as exc:
                 self._logger.warning("[MeshPlanner] Planning attempt failed: %s", exc)
             await self._idle(interval, mark)
+
+    def _planning_brief(self, context: Any) -> str:
+        """The deployment's planning brief, and how this goal's source takes work back."""
+        method = (context or {}).get("work_method") if isinstance(context, dict) else None
+        return "\n\n".join(
+            str(part).strip() for part in (self.config.get("mesh_planning_brief"), method)
+            if part and str(part).strip()
+        )
 
     def _mesh_capability_catalog(self) -> Dict[str, Any]:
         catalog: Dict[str, Any] = {}
@@ -1491,8 +1546,8 @@ class Mesh:
                                 response_capability=self.config.get(
                                     "mesh_response_capability"
                                 ),
-                                planning_brief=self.config.get(
-                                    "mesh_planning_brief"
+                                planning_brief=self._planning_brief(
+                                    definition.get("context")
                                 ),
                             )
                             with workflow_budget_scope(
@@ -1622,7 +1677,7 @@ class Mesh:
                 if overall != "waiting":
                     self._redis_store.unregister_active_workflow(workflow_id)
                 self._workflow_activity.pop(workflow_id, None)
-                return {
+                return self._goal_result({
                     "workflow_id": workflow_id,
                     "status": overall,
                     "obligation_status": obligation_status,
@@ -1634,10 +1689,63 @@ class Mesh:
                         terminal_summaries[0] if len(terminal_summaries) == 1 else ""
                     ),
                     "steps": steps,
-                }
+                }, current_step_ids, dependency_ids)
             await self._idle_for(interval, mark)
         self._workflow_activity.pop(workflow_id, None)
         raise TimeoutError(f"Workflow {workflow_id!r} did not finish within {timeout}s")
+
+    @staticmethod
+    def _goal_result(result: Dict[str, Any], current: set, dependencies: set) -> Dict[str, Any]:
+        """Add what a caller reads from a goal, as run_task and workflow return it.
+
+        ``output`` is what the goal delivered: the completed final step of the
+        current plan (its response step, or its only terminal step).
+        ``evidence`` collects every current step's tool observations.
+        ``waiting`` names the step paused for a person, with why.
+        """
+        from jarviscore.core.envelope import caller_view
+
+        steps = [step for step in result["steps"] if str(step.get("id")) in current]
+        evidence: List[Dict[str, Any]] = []
+        seen: set = set()
+        for step in steps:
+            for item in caller_view(step.get("output") or {}).get("evidence") or []:
+                marker = item.get("tool_receipt_id") or id(item)
+                if marker not in seen:
+                    seen.add(marker)
+                    evidence.append({**item, "step_id": step.get("id")})
+        delivered = [
+            step for step in steps
+            if step.get("status") == "completed" and str(step.get("id")) not in dependencies
+            and isinstance(step.get("output"), dict)
+        ]
+        final = next((step for step in delivered if step.get("effect") == "final_response"), None)
+        if final is None and len(delivered) == 1:
+            final = delivered[0]
+        envelope = caller_view(final["output"]) if final else {}
+        output = envelope.get("output", envelope.get("payload")) if isinstance(envelope, dict) else None
+        if final and not result.get("result_summary") and isinstance(envelope, dict):
+            result["result_summary"] = str(envelope.get("result_summary") or "")
+        waiting = next((step for step in steps if step.get("status") == "waiting"), None)
+        if result.get("status") == "failed" and not result.get("error"):
+            # Why it failed, in the failing step's own words, not only in steps.
+            stopped = next((step for step in steps if step.get("status") == "failed"), None) \
+                or next((step for step in steps if step.get("status") == "blocked"), None)
+            saved = (stopped or {}).get("output") or {}
+            reason = saved.get("error") or saved.get("result_summary") or (stopped or {}).get("error")
+            if reason:
+                result["error"] = str(reason)
+        result.update({
+            "output": output,
+            "evidence": evidence,
+            "waiting": {
+                "step_id": waiting.get("id"),
+                "reason": str((waiting.get("output") or {}).get("result_summary")
+                              or (waiting.get("output") or {}).get("error") or ""),
+                "metadata": (waiting.get("output") or {}).get("yield_metadata") or {},
+            } if waiting else None,
+        })
+        return result
 
     def cancel_goal(self, workflow_id: str, *, reason: str = "Goal cancelled") -> bool:
         """Durably cancel shared work so no peer can claim or commit it later."""
@@ -1670,14 +1778,26 @@ class Mesh:
         decision: str,
         resolved_by: str = "",
         note: str = "",
+        approver=None,
+        assertion: Optional[str] = None,
         timeout: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """Record a person's decision on a waiting action and continue its step."""
+        """Record a person's decision on a waiting action and continue its step.
+
+        Who decided comes from ``assertion`` (an approval assertion signed by your
+        backend over this exact action, see ``control.approvals.sign_assertion``),
+        else from ``approver`` (a ``control.approvals.Approver`` your code built),
+        else from ``resolved_by`` (recorded as unauthenticated). When the deployment
+        requires roles, a different person from the requester, or a verified
+        approver, an approval that does not meet it raises ``ApprovalRefused``.
+        The first decision stands; a later one raises ``ValueError``.
+        """
         from jarviscore.contracts.hitl import (
             APPROVED_DECISIONS,
             REJECTED_DECISIONS,
             normalize_hitl_decision,
         )
+        from jarviscore.kernel import approval
 
         if not self._started or self._redis_store is None:
             raise RuntimeError("A started Redis-backed Mesh is required to resolve HITL.")
@@ -1687,11 +1807,38 @@ class Mesh:
         step_id = self._redis_store.get_hitl_action_step(workflow_id, action_id)
         if step_id is None:
             raise KeyError(f"Workflow {workflow_id!r} has no action {action_id!r} awaiting a decision")
-        if self._redis_store.get_hitl_resolution(workflow_id, step_id, action_id) is not None:
-            raise ValueError("This action has already been decided.")
-        self._redis_store.resolve_hitl_request(
-            workflow_id, step_id, normalized.value,
-            responder=resolved_by, comment=note, action_id=action_id,
+        approval.record_decision(
+            self._redis_store, workflow_id, step_id, action_id, normalized.value,
+            resolved_by=resolved_by, note=note, approver=approver, assertion=assertion,
+        )
+        return await self.resume_goal(workflow_id, step_id, timeout=timeout)
+
+    async def reconcile_hitl(
+        self,
+        workflow_id: str,
+        action_id: str,
+        *,
+        performed: bool,
+        outcome: Optional[Dict[str, Any]] = None,
+        resolved_by: str = "",
+        note: str = "",
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Settle an approved action whose outcome is unknown (its run stopped while carrying it out).
+
+        Check the provider, then say whether it happened: ``performed=True`` records
+        ``outcome`` and the action never runs again; ``performed=False`` lets it run.
+        """
+        from jarviscore.kernel import approval
+
+        if not self._started or self._redis_store is None:
+            raise RuntimeError("A started Redis-backed Mesh is required to reconcile HITL.")
+        step_id = self._redis_store.get_hitl_action_step(workflow_id, action_id)
+        if step_id is None:
+            raise KeyError(f"Workflow {workflow_id!r} has no action {action_id!r}")
+        approval.reconcile(
+            self._redis_store, workflow_id, step_id, action_id,
+            performed=performed, outcome=outcome, resolved_by=resolved_by, note=note,
         )
         return await self.resume_goal(workflow_id, step_id, timeout=timeout)
 
@@ -1758,7 +1905,7 @@ class Mesh:
                 self._planning_llm(),
                 capabilities=self._mesh_capability_catalog(),
                 response_capability=self.config.get("mesh_response_capability"),
-                planning_brief=self.config.get("mesh_planning_brief"),
+                planning_brief=self._planning_brief(definition.get("context")),
             )
             with workflow_budget_scope(
                 self._redis_store,
@@ -2292,7 +2439,7 @@ class Mesh:
         )
         try:
             try:
-                with act_for(self._acting_for(workflow)), spending_scope(self._redis_store), \
+                with act_for(self._acting_for(workflow), self._mandate(workflow), self._scopes(workflow)), spending_scope(self._redis_store), \
                         workflow_budget_scope(
                     self._redis_store,
                     workflow_id,
@@ -2417,7 +2564,7 @@ class Mesh:
         lease_lost = asyncio.Event()
 
         async def owned_work():
-            with act_for(self._acting_for(workflow)), spending_scope(self._redis_store), \
+            with act_for(self._acting_for(workflow), self._mandate(workflow), self._scopes(workflow)), spending_scope(self._redis_store), \
                     in_step(workflow_id, step_id), workflow_budget_scope(
                 self._redis_store,
                 workflow_id,
@@ -2454,13 +2601,23 @@ class Mesh:
                             and len(step_def.get("depends_on", [])) == 1
                             and len(direct_dependency_results) == 1
                         ):
-                            artifact = copy.deepcopy(
-                                next(iter(direct_dependency_results.values()))
+                            dependency_id, artifact = next(iter(direct_dependency_results.items()))
+                            saved = (
+                                self._redis_store.get_step_output(workflow_id, dependency_id) or {}
                             )
-                            return attach_result_summary({
-                                "status": "success",
-                                "output": artifact,
-                            })
+                            producer = saved.get("output")
+                            reply = (
+                                producer.get("result_summary")
+                                if isinstance(producer, dict)
+                                else None
+                            )
+                            return attach_result_summary(
+                                {
+                                    "status": "success",
+                                    "output": copy.deepcopy(artifact),
+                                    "result_summary": reply,
+                                }
+                            )
                         async with self._bound_step_workspace(agent, task) as binding:
                             bound_result = await agent.execute_task(task)
                             if isinstance(bound_result, dict):
@@ -2497,21 +2654,15 @@ class Mesh:
                                 and isinstance(bound_result, dict)
                                 and bound_status in {"success", "epoch_exhausted"}
                             ):
+                                from jarviscore.execution.workspace import DELTA_IGNORED_NAMES
+
                                 delta = await binding.export_delta(
                                     f"workflows/{workflow_id}/workspace_deltas/{step_id}",
                                     ignored_names=tuple(
                                         self.config.get(
                                             "workspace_delta_ignored_names"
                                         )
-                                        or (
-                                            ".git",
-                                            ".tmp",
-                                            ".venv",
-                                            "__pycache__",
-                                            "node_modules",
-                                            "output",
-                                            "target",
-                                        )
+                                        or DELTA_IGNORED_NAMES
                                     ),
                                 )
                                 if delta.added or delta.modified or delta.deleted:
@@ -2529,6 +2680,12 @@ class Mesh:
                                         continue
                                     entry = delta_entries.get(str(evidence.get("path") or ""))
                                     if entry is None:
+                                        logger.warning(
+                                            "Step %s wrote %s, but it is not among the files the "
+                                            "step changed (an ignored folder, deleted again, or "
+                                            "left as it was); its record is dropped",
+                                            step_id, evidence.get("path"),
+                                        )
                                         continue
                                     if (
                                         str(evidence.get("sha256") or "")
@@ -2603,6 +2760,17 @@ class Mesh:
                 await asyncio.gather(work, return_exceptions=True)
 
         s = result.get("status", "?") if isinstance(result, dict) else "done"
+        if s == "epoch_exhausted" and provider_unavailable(result):
+            # The model provider was away: resume from the checkpoint after a wait that
+            # grows per outage, without spending the step's epoch limit.
+            if self._redis_store.postpone_claimed_step(
+                workflow_id, step_id, claim_id, resume_agent_id=agent.agent_id,
+            ):
+                self._logger.warning(
+                    "[DistributedWorker] '%s' in '%s' waits for the model provider",
+                    step_id, workflow_id,
+                )
+            return
         if s == "epoch_exhausted":
             step_state = self._redis_store.get_step_definition(workflow_id, step_id) or {}
             execution_epochs = int(step_state.get("execution_epochs") or 1)
@@ -2644,6 +2812,20 @@ class Mesh:
                     workflow_id,
                 )
             return
+        from jarviscore.control.effects import Effect, EffectDenied, content_digest, mediated
+
+        try:
+            # Delivering the step's result to the steps and caller after it is an effect.
+            with mediated(
+                Effect("output", "deliver", target=str(step_id), agent=agent.agent_id,
+                       attributes={"status": str(s), **content_digest(result)}),
+                workflow_id=workflow_id, step_id=step_id,
+            ):
+                pass
+        except EffectDenied as exc:
+            result = {"status": "failure", "error": f"Result not delivered: {exc}",
+                      "semantic_error": "POLICY_REFUSED"}
+            s = "failure"
         terminal = terminal_step_status(s)
         committed = self._redis_store.finish_claimed_step(
             workflow_id,
@@ -2759,6 +2941,20 @@ class Mesh:
         """
         value = (workflow.get("context") or {}).get("acting_for")
         return str(value) if value else None
+
+    @staticmethod
+    def _mandate(workflow: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """What the person delegated for this workflow (control.mandate), as registered
+        with its goal by trusted application code; never from what agents write."""
+        value = (workflow.get("context") or {}).get("mandate")
+        return value if value is not None else None
+
+    @staticmethod
+    def _scopes(workflow: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """What the person may do in their organisation (control.scopes), as registered with
+        the work by trusted application code; never from what agents write."""
+        value = (workflow.get("context") or {}).get("scopes")
+        return value if value is not None else None
 
     def _node_can_access_workspace(self, workflow_id: str) -> bool:
         workflow = self._redis_store.get_workflow_definition(workflow_id) or {}
@@ -2911,11 +3107,24 @@ class Mesh:
         this work's result anyway, so continuing only spends tokens and tool calls.
         """
         interval = max(0.1, lease_seconds / 3)
+        renewed = time.monotonic()
         while True:
             await asyncio.sleep(interval)
-            if not self._redis_store.renew_step_claim(
-                workflow_id, step_id, claim_id, lease_seconds
-            ):
+            try:
+                held = self._redis_store.renew_step_claim(
+                    workflow_id, step_id, claim_id, lease_seconds
+                )
+            except Exception as exc:
+                # The store did not answer, so the claim may still be ours: try again next
+                # beat, and give the work up only once the lease has run out unrenewed.
+                held = time.monotonic() - renewed < lease_seconds
+                self._logger.warning(
+                    "Claim renewal for %s/%s failed: %s", workflow_id, step_id, exc
+                )
+            else:
+                if held:
+                    renewed = time.monotonic()
+            if not held:
                 if lease_lost is not None:
                     lease_lost.set()
                 if work is not None and not work.done():
@@ -3561,9 +3770,13 @@ class Mesh:
         task: str = "",
         context: Optional[Dict[str, Any]] = None,
         complexity: Optional[str] = None,
+        on_behalf_of: Any = None,
     ) -> Dict[str, Any]:
         """
         Dispatch a single task to an agent by role.
+
+        ``on_behalf_of`` (an ``OnBehalfOf``, ``Person`` or person key) is whom the
+        task works for: their credentials, within their mandate, named on every record.
 
         This is the primary user-facing API for running a task on a specific
         agent.  It wraps ``delegate()`` with a friendlier signature and adds
@@ -3600,7 +3813,62 @@ class Mesh:
 
         from jarviscore.core.envelope import caller_view
 
-        return caller_view(await self.delegate(to=role, task=task, context=ctx or None))
+        from jarviscore.auth.principal import act_for
+
+        with act_for(on_behalf_of):
+            return caller_view(await self.delegate(to=role, task=task, context=ctx or None))
+
+    # ─────────────────────────────────────────────────────────────────
+    # YOUR USERS' ACCOUNTS
+    # ─────────────────────────────────────────────────────────────────
+
+    def _people_accounts(self):
+        if self._auth_manager is None:
+            raise RuntimeError(
+                "No account can be connected: start the mesh with a Nexus gateway "
+                "(NEXUS_GATEWAY_URL) or an auth_mode."
+            )
+        return self._auth_manager
+
+    async def connect(
+        self,
+        provider: str,
+        *,
+        on_behalf_of: Any,
+        return_url: Optional[str] = None,
+        provider_scopes: Optional[List[str]] = None,
+    ) -> Dict[str, str]:
+        """Start connecting a person's ``provider`` account; returns ``auth_url`` to send them to.
+
+        The person consents in their browser and lands on ``return_url``. From
+        then on, work done ``on_behalf_of`` them finds the connection by itself.
+        ``provider_scopes`` are the provider's OAuth scopes to ask for (default: the
+        provider's registered ones), not your organisation's scopes. Returns
+        ``{"auth_url": ..., "connection_id": ...}``. Raises ``RuntimeError`` when the
+        mesh has no Nexus gateway (``NEXUS_GATEWAY_URL``) or ``auth_mode``.
+        """
+        from jarviscore.auth.principal import act_for, on_behalf_of as resolve
+
+        principal = resolve(on_behalf_of)
+        if principal is None:
+            raise ValueError("connect() needs the person whose account this is")
+        manager = self._people_accounts()
+        with act_for(principal):
+            connection_id, auth_url = await manager.begin_authentication(
+                provider, scopes=provider_scopes, return_url=return_url,
+            )
+        return {"auth_url": auth_url, "connection_id": connection_id}
+
+    async def connected(self, provider: str, *, on_behalf_of: Any) -> bool:
+        """Whether the person has an active ``provider`` connection the agents can use."""
+        from jarviscore.auth.principal import act_for, on_behalf_of as resolve
+
+        principal = resolve(on_behalf_of)
+        if principal is None:
+            raise ValueError("connected() needs the person whose account this is")
+        manager = self._people_accounts()
+        with act_for(principal):
+            return bool(await manager.discover(provider))
 
     # ─────────────────────────────────────────────────────────────────
     # DIAGNOSTICS
@@ -3767,3 +4035,21 @@ class Mesh:
             f"agents={len(self.agents)} "
             f"started={self._started}>"
         )
+
+
+def _with_principal(context: Optional[Dict[str, Any]], value: Any) -> Optional[Dict[str, Any]]:
+    """``context`` with whom the work is for, from ``on_behalf_of``: one source, never two."""
+    from jarviscore.auth.principal import on_behalf_of
+
+    principal = on_behalf_of(value)
+    if principal is None:
+        return context
+    merged = dict(context or {})
+    for key, value in (("acting_for", principal.person), ("mandate", principal.mandate),
+                       ("scopes", principal.scopes)):
+        if value is None:
+            continue
+        if key in merged and merged[key] != value:
+            raise ValueError(f"context[{key!r}] and on_behalf_of disagree; pass whom the work is for once")
+        merged[key] = value
+    return merged

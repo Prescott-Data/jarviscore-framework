@@ -384,6 +384,9 @@ async def test_execute_goal_compiles_publishes_and_peers_claim_by_capability(mon
     assert result["status"] == "completed"
     assert result["result_summary"] == "The evidence was analysed successfully."
     assert [step["status"] for step in result["steps"]] == ["completed", "completed"]
+    # What the goal delivered, as run_task returns it: no digging through steps.
+    assert result["output"] == {"used": {"evidence": ["source-1"]}}
+    assert result["evidence"] == [] and result["waiting"] is None
     assert researcher.received[0]["context"]["objective"] == "Find evidence and analyse it"
     assert researcher.received[0]["context"]["source_context"]["lead"]["email"] == (
         "lead@example.com"
@@ -620,6 +623,8 @@ async def test_execute_goal_propagates_non_success_without_hanging(
     assert result["status"] == expected_status
     assert [step["status"] for step in result["steps"]] == [upstream_status, "blocked"]
     assert analyst.received == []
+    if expected_status == "failed":
+        assert result["error"] == "source unavailable", "the failing step's reason, not only in steps"
 
 
 class ApprovalPeer(ResearchPeer):
@@ -676,6 +681,7 @@ async def test_a_person_resolves_a_waiting_action_through_hitl(monkeypatch, deci
         await mesh.stop()
 
     assert first["status"] == "waiting"
+    assert first["waiting"]["step_id"] == "research" and first["output"] is None
     assert pending["status"] == "pending" and pending["action"]["consequence"] == "Places the order"
     assert resumed["status"] == "completed"
     assert analyst.received[0]["context"]["previous_step_results"] == {
@@ -1309,17 +1315,37 @@ async def test_hold_blocks_multi_system_effects_but_final_response_still_runs(mo
 
 
 @pytest.mark.asyncio
-async def test_final_response_can_pass_through_one_validated_dependency(monkeypatch):
+@pytest.mark.parametrize(
+    "source_output, reply",
+    [
+        ({"document_id": "deck-1", "status": "existing"}, None),
+        (
+            {"document_id": "deck-1", "status": "existing"},
+            "Found the requested deck; no changes made.",
+        ),
+        ({"answer": "Structured data wording"}, "The complete authored reply, with its caveat."),
+    ],
+)
+async def test_final_response_can_pass_through_one_validated_dependency(
+    monkeypatch, source_output, reply
+):
     store = MockRedisContextStore()
     monkeypatch.setattr(Mesh, "_init_redis", lambda self, settings: store)
     monkeypatch.setattr(Mesh, "_init_blob_storage", lambda self, settings: None)
     monkeypatch.setattr(Mesh, "_init_nexus", lambda self: None)
     monkeypatch.setattr(Mesh, "_init_athena", lambda self, settings: None)
     mesh = Mesh(config={"p2p_enabled": False, "distributed_poll_interval": 0.01})
-    mesh.add(CollateralPeer, agent_id="worker")
+    worker = mesh.add(CollateralPeer, agent_id="worker")
     responder = mesh.add(PassthroughResponsePeer, agent_id="responder")
-    artifact = {"document_id": "deck-1", "status": "existing"}
+    artifact = source_output
 
+    async def produce(task):
+        result = {"status": "success", "output": artifact}
+        if reply is not None:
+            result["result_summary"] = reply
+        return result
+
+    worker.execute_task = produce
     await mesh.start()
     store.publish_workflow(
         "wf-response-passthrough",
@@ -1327,12 +1353,19 @@ async def test_final_response_can_pass_through_one_validated_dependency(monkeypa
         obligations=[],
         steps=[
             {
-                "id": "find", "capability": "sales_collateral", "effect": "read",
-                "systems": [], "task": "Find collateral", "depends_on": [],
+                "id": "find",
+                "capability": "sales_collateral",
+                "effect": "read",
+                "systems": [],
+                "task": "Find collateral",
+                "depends_on": [],
             },
             {
-                "id": "respond", "capability": "final_response",
-                "effect": "final_response", "systems": [], "task": "Return collateral",
+                "id": "respond",
+                "capability": "final_response",
+                "effect": "final_response",
+                "systems": [],
+                "task": "Return collateral",
                 "depends_on": ["find"],
             },
         ],
@@ -1350,7 +1383,8 @@ async def test_final_response_can_pass_through_one_validated_dependency(monkeypa
     assert responder.received == []
     persisted = store.get_step_output("wf-response-passthrough", "respond")
     assert persisted["output"]["output"] == artifact
-    assert persisted["output"]["result_summary"] == "Task completed."
+    assert persisted["output"]["result_summary"] == (reply or "Task completed.")
+    assert source_output == artifact
 
 
 @pytest.mark.asyncio
@@ -1612,3 +1646,13 @@ async def test_cancelling_execute_goal_tombstones_shared_workflow(monkeypatch):
     assert store.is_workflow_cancelled("wf-cancel-goal") is True
     assert store.get_step_status("wf-cancel-goal", "unavailable") == "cancelled"
     assert "wf-cancel-goal" not in store.get_active_workflows()
+
+def test_a_failed_goal_names_the_failed_step_not_one_blocked_behind_it():
+    from jarviscore.core.mesh import Mesh
+
+    result = Mesh._goal_result({"status": "failed", "steps": [
+        {"id": "publish", "status": "blocked", "blocked_by": ["fetch"]},
+        {"id": "fetch", "status": "failed", "output": {"error": "source unavailable"}},
+    ]}, {"publish", "fetch"}, set())
+
+    assert result["error"] == "source unavailable"

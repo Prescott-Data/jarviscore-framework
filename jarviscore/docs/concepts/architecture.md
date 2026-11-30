@@ -229,6 +229,10 @@ or return `already_satisfied` with evidence that the requested real-world
 outcome already exists. The latter completes as a successful no-op instead of
 repeating the mutation. Invalid reviews fail closed. This protects conditional
 effects without encoding provider sequences or domain decisions in atoms.
+The review judges preconditions only: a call missing required arguments is
+refused before review, permission to act is left to policy and approval, and
+the same call redirected twice is stopped (`EFFECT_INTENT_UNRESOLVED`) so the
+agent reports the missing evidence instead of asking again.
 
 The workflow budget caps the existing Kernel lease and goal loop. Every LLM call
 made during planning, evaluation, dependency review, effect review, direct step
@@ -285,7 +289,7 @@ flowchart LR
 
 | Phase | What happens |
 |---|---|
-| Observe | The Kernel recalls what earlier sessions recorded about the task (`UnifiedMemory.recall()`). Each turn the agent sees the mission, its working notes, the recent tool receipts and its last ten exchanges; a continued step restores these from its checkpoint. |
+| Observe | The Kernel recalls what earlier sessions recorded about the task (`UnifiedMemory.recall()`). Each turn the agent sees the mission and everything it has done in the step (while the model's context holds it), with its working notes and the receipts of calls that have left view; a continued step restores these from its checkpoint. |
 | Orient | The Kernel formats all context into a system prompt and calls the LLM to produce a next-action decision. |
 | Decide | The LLM response is parsed into a structured action: a tool call, a sub-agent invocation, a HITL escalation, or a completion signal. |
 | Act | The framework executes the chosen action and writes the outcome back to memory via `UnifiedMemory.log_turn()`. |

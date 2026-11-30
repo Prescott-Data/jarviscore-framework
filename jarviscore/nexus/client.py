@@ -40,6 +40,19 @@ from .strategy import apply_strategy
 logger = logging.getLogger(__name__)
 
 
+def with_base_url(config: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """The strategy's config with the API base URL Nexus registered for the connection.
+
+    It names the provider's own host (or the instance the person connected), so a
+    credential may be sent there: see ``jarviscore.nexus.hosts``.
+    """
+    merged = dict(config) if isinstance(config, dict) else {}
+    base = payload.get("api_base_url")
+    if isinstance(base, str) and base and "api_base_url" not in merged:
+        merged["api_base_url"] = base
+    return merged
+
+
 class NexusClient:
     """
     HTTP client for the Nexus Gateway.
@@ -93,9 +106,9 @@ class NexusClient:
         response = await self.client.get("/v1/providers")
         response.raise_for_status()
         grouped = response.json()
-        wanted = _provider_key(name)
+        wanted = broker_name(name)
         present = any(
-            wanted == _provider_key(listed)
+            wanted == broker_name(str(listed))
             for providers in grouped.values()
             if isinstance(providers, dict)
             for listed in providers
@@ -236,11 +249,31 @@ class NexusClient:
         Raises httpx.HTTPStatusError on failure (e.g. 409 ATTENTION_REQUIRED
         means the user must re-consent via a new handshake).
         """
-        response = await self.client.post(f"/v1/refresh/{connection_id}")
+        response = await self.client.post(f"/v1/refresh/{connection_id}", headers=self._principal_headers())
         response.raise_for_status()
         logger.info(f"Token refreshed for connection {connection_id}")
 
     # ── Data Plane ────────────────────────────────────────────────
+
+    #: Who a request acts for when no person is set (the deployment's own identity).
+    default_subject: Optional[str] = None
+
+    def _principal_headers(self) -> Dict[str, str]:
+        """Whom, by which agent, for which operation: Nexus releases a credential only
+        for the subject that owns the connection, and records all three."""
+        from jarviscore.auth.principal import acting_for, operation
+        from jarviscore.control.effects import scope
+
+        headers: Dict[str, str] = {}
+        person = acting_for.get() or self.default_subject
+        if person:
+            headers["X-Nexus-Subject"] = self._ensure_uuid(str(person))
+        agent = (scope.get() or {}).get("agent")
+        if agent:
+            headers["X-Nexus-Agent"] = str(agent)
+        if operation.get():
+            headers["X-Nexus-Operation"] = str(operation.get())[:128]
+        return headers
 
     async def get_token(self, connection_id: str) -> Dict[str, Any]:
         """
@@ -255,7 +288,7 @@ class NexusClient:
 
         Agents store only the connection_id. Tokens are fetched on demand.
         """
-        response = await self.client.get(f"/v1/token/{connection_id}")
+        response = await self.client.get(f"/v1/token/{connection_id}", headers=self._principal_headers())
         response.raise_for_status()
         return response.json()
 
@@ -276,6 +309,7 @@ class NexusClient:
                 "workspace_id": self._ensure_uuid(user_id),
                 "provider_name": broker_name(provider),
             },
+            headers=self._principal_headers(),
         )
         if response.status_code == 404:
             return None
@@ -296,7 +330,7 @@ class NexusClient:
         return DynamicStrategy(
             type=strategy.get("type") or token_data.get("type") or "oauth2",
             credentials=token_data.get("credentials", {}),
-            config=strategy.get("config") or {},
+            config=with_base_url(strategy.get("config"), token_data),
             expires_at=token_data.get("expires_at"),
         )
 
@@ -326,8 +360,3 @@ class NexusClient:
     async def close(self):
         """Close the underlying HTTP client."""
         await self.client.aclose()
-
-
-def _provider_key(name: str) -> str:
-    """The broker's form of a provider name, for comparing two spellings of one provider."""
-    return str(name).strip().lower().replace("_", "-")

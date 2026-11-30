@@ -11,7 +11,7 @@ import socket
 import sys
 from pathlib import Path
 
-from jarviscore.execution.coder_sandbox import BashExecutor, GitHelper
+from jarviscore.execution.coder_sandbox import GitHelper
 
 
 def _jsonable(value):
@@ -49,6 +49,24 @@ class ParentRPC:
                 raise HostNotAllowed(response["error"])
             raise RuntimeError(response["error"])
         return response.get("result")
+
+
+def _tool_function(rpc: ParentRPC, name: str, params: list):
+    """One of the agent's tools as a function the program calls.
+
+    The call runs in the parent, through the agent's own tool path (its hooks,
+    approvals and receipts); only what the program keeps reaches the model.
+    """
+
+    def call(*args, **kwargs):
+        if len(args) > len(params):
+            raise TypeError(f"{name}() takes {len(params)} positional arguments ({', '.join(params)})")
+        arguments = dict(zip(params, args))
+        arguments.update(kwargs)
+        return rpc.call("tool_call", {"name": name, "params": _jsonable(arguments)})
+
+    call.__name__ = name
+    return call
 
 
 class MeshFacade:
@@ -146,13 +164,9 @@ async def execute(request: dict) -> dict:
     if request.get("browser"):
         return await execute_browser_code(request, rpc)
     mesh = MeshFacade(rpc)
-    bash = BashExecutor(
-        workspace,
-        timeout=int(request.get("bash_timeout", 120)),
-        allow_unsafe_local_execution=bool(
-            request.get("allow_unsafe_local_execution", False)
-        ),
-    )
+    def bash(command: str, *, cwd: str | None = None) -> dict:
+        return rpc.call("workspace_run", {"command": command, "cwd": cwd})
+
     git = GitHelper(bash, workspace)
 
     def blob_path(filename: str) -> Path:
@@ -198,6 +212,10 @@ async def execute(request: dict) -> dict:
     for key, value in (request.get("context") or {}).items():
         if not key.startswith("_"):
             namespace[key] = value
+    reserved = set(namespace)
+    for name, params in (request.get("tools") or {}).items():
+        if name.isidentifier() and name not in reserved:
+            namespace[name] = _tool_function(rpc, name, list(params))
 
     stdout = io.StringIO()
     try:

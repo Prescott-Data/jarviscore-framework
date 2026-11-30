@@ -17,7 +17,10 @@ def create_coder_sandbox(*args, **kwargs):
     return _create_coder_sandbox(*args, **kwargs)
 
 
-def test_local_process_execution_fails_closed_by_default(tmp_path):
+def test_local_process_execution_fails_closed_without_confinement(tmp_path, monkeypatch):
+    import jarviscore.execution.isolation as isolation
+
+    monkeypatch.setattr(isolation, "confinement_prefix", lambda *args: None)
     sandbox = _create_coder_sandbox(workspace_dir=tmp_path)
 
     with pytest.raises(BashPermissionError, match="Local process execution is disabled"):
@@ -144,7 +147,7 @@ def test_workspace_run_accepts_explicit_domain_commands(tmp_path, monkeypatch):
     monkeypatch.setattr(
         sandbox._bash,
         "_run",
-        lambda command, cwd=None: {
+        lambda command, cwd=None, *, command_prefix=None: {
             "success": True,
             "stdout": command,
             "stderr": "",
@@ -203,6 +206,15 @@ def test_workspace_run_receives_only_trusted_build_environment(tmp_path, monkeyp
     assert result["success"] is True
     assert result["stdout"].splitlines() == [str(cache), "missing"]
     assert cache.is_dir()
+
+
+def test_workspace_clone_keeps_runtime_output_out_of_the_project(tmp_path):
+    original = create_coder_sandbox(workspace_dir=tmp_path / "original")
+
+    bound = original.for_workspace(tmp_path / "bound")
+
+    assert bound.output_dir == tmp_path / "bound" / ".jarviscore" / "output"
+    assert not (tmp_path / "bound" / "output").exists()
 
 
 def test_workspace_clone_accepts_trusted_command_timeout_and_cache(tmp_path):

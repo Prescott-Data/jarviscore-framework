@@ -100,11 +100,16 @@ These become important once you run more than two agents concurrently against a 
 |---|---|---|
 | `LLM_TIMEOUT` | `120.0` | Seconds before an LLM call times out. |
 | `LLM_CONNECT_TIMEOUT` | `10.0` | Seconds to establish the connection (TCP and TLS), separate from `LLM_TIMEOUT`. |
-| `LLM_TEMPERATURE` | `0.7` | Sampling temperature for all providers. |
+| `LLM_KEEPALIVE_SECONDS` | `120.0` | Seconds an idle provider connection is kept for the next call (Azure, Claude, the promotion endpoint and vLLM). The SDK default of 5 s is shorter than the tool work between agent turns, so most calls reconnected; keep this below your provider's idle timeout (Azure: 240 s). |
+| `LLM_PREWARM` | `true` | Open the primary provider's connection while an agent starts, so its first call skips the TCP and TLS handshake. Only a bare request to the provider's host is sent; a failed warm-up is ignored. |
+| `LLM_TEMPERATURE` | `0.7` | Sampling temperature for every call that does not set its own, on all providers. An agent's turns do not set one, so this decides how repeatable their work is; `0` for the most repeatable. |
 | `LLM_MAX_CONCURRENT` | `0` | Most calls in flight per deployment. `0` leaves the governor to find the level (up to `LLM_CONCURRENCY_CEILING`). With the governor disabled, a process-wide cap. |
 | `LLM_MAX_RETRIES_429` | `4` | Retry attempts when a provider returns 429 before giving up. |
 | `LLM_429_BASE_DELAY` | `2.0` | Exponential backoff base delay in seconds. Actual delay: `min(base × 2^attempt, 60s)`. |
-| `LLM_MODEL_OUTPUT_LIMITS` | `{}` | JSON map of model or deployment name to its completion-token ceiling, e.g. `{"gpt-5.2-chat": 128000}`. Calls that do not set `max_tokens` receive the serving model's declared ceiling, bounded by the remaining workflow budget. Declare reasoning models here: their hidden reasoning is billed against the same allowance. |
+| `LLM_MODEL_OUTPUT_LIMITS` | `{}` | JSON map of model or deployment name to its completion-token ceiling, e.g. `{"gpt-5.2-chat": 32000}`; it must be smaller than the model's context window (`LLM_MODEL_CONTEXT_WINDOWS`), or an agent's turn is refused with an error naming both. Calls that do not set `max_tokens` receive the serving model's declared ceiling, bounded by the remaining workflow budget. Declare reasoning models here: their hidden reasoning is billed against the same allowance. |
+| `LLM_MODEL_CONTEXT_WINDOWS` | `{}` | JSON map of model or deployment name to its context window in tokens, e.g. `{"gemini-2.5-pro": 1048576}`. An agent keeps everything it has done in a step in view while it fits the serving model's window. |
+| `LLM_MODEL_REASONING_LEVELS` | `{}` | JSON map of model or deployment name to its reasoning level (`low`, `medium`, `high`), e.g. `{"gemini-3-pro": "low"}`. Sent with every call to that model: as Gemini's thinking level on the Gemini and Vertex AI providers, as the standard `reasoning_effort` on an OpenAI-style endpoint (Azure, or a gateway that fronts other providers), and as Claude's `output_config.effort`. A call may name its own level with `generate(..., reasoning="low")`, which wins over the declared one: one model can reason briefly for a bulk check and longer for an agent's turn. Only a model declared here takes a level; one asked of an undeclared model is left out (it would refuse the request) and logged once. A model that is not declared is sent none and decides for itself how long to reason. |
+| `LLM_DEFAULT_CONTEXT_WINDOW` | `128000` | Context window taken for a model that is not declared above. |
 | `LLM_DEFAULT_MAX_TOKENS` | `4000` | Output allowance for calls to models without a declared ceiling. |
 | `LLM_PRICES` | `{}` | JSON map of model or deployment name to its price per 1M tokens, e.g. `{"gpt-5.6-luna": {"input": 1.25, "output": 10.0, "cached": 0.125}}`. Declared prices override the built-in table. Cached input is billed at `cached` when given. A model with no known price is costed at $3/$15 per 1M input/output tokens, logged once as an estimate, and its calls report `price_source: "default"`. |
 | `AZURE_CONTENT_FILTER_REPAIR_ENABLED` | `false` | Opt into an Azure-specific content-filter retry that applies a provider-safe preamble and neutral wording after the raw prompt is rejected. Off by default so prompt rewriting never hides developer intent. |
@@ -149,6 +154,7 @@ requires one generative LLM provider from the preceding section.
 | `TYPESAFE_BASE_URL` | TypeSafe SDK default | Optional compatible gateway or test endpoint. |
 | `TYPESAFE_TIMEOUT` | `10.0` | Decision request timeout in seconds. |
 | `KERNEL_ROUTER_PROVIDER` | `llm` | Set to `typesafe` to opt into Jev-backed Kernel role selection. |
+| `KERNEL_ROUTER_MAY_ANSWER` | `true` | Let the router answer, in the same call, a task that needs no role (summarising, rewording, explaining or drafting from the task text, with no tool, data, calculation or action). Applies only when the router runs on the model the communicator would use. |
 | `TYPESAFE_ROUTER_MIN_CONFIDENCE` | `0.5` | Minimum Jev routing confidence. Validate against your workload before changing production behavior. |
 | `TASK_COMPLEXITY_PROVIDER` | `llm` | Set to `typesafe` to classify direct Kernel versus Planner execution with Jev. |
 | `TYPESAFE_COMPLEXITY_MIN_CONFIDENCE` | `0.5` | Below this confidence, preserve the full planning path. |
@@ -379,6 +385,7 @@ Required only when agents call third-party services (GitHub, Slack, Jira, Stripe
 | `NEXUS_RETURN_URL` | `http://localhost:8000/oauth/callback` | OAuth callback URL; the Nexus broker redirects here after consent. |
 | `NEXUS_DEFAULT_USER_ID` | `jarviscore-agent` | User identity passed to Nexus for credential lookups. |
 | `NEXUS_SEED_PROVIDERS` | `true` | Before a consent, register the provider through the Gateway when its listing does not show it. Suits a local stack. Set `false` behind a shared Gateway or a policy layer that manages providers itself; a refused registration (401, 403, 404, 405) is logged and the consent goes ahead either way. |
+| `NEXUS_SUBJECT_BINDING` | `optional` | For `jarviscore nexus up`: the broker's `SUBJECT_BINDING`. `required` releases a credential only to work naming the person who owns it; use it when agents act for your users ([guide](../guides/acting-for-your-users.md#3-make-nexus-hold-you-to-it)). |
 | `AUTH_STRATEGY_CACHE_TTL` | `300` | Seconds before the resolved auth strategy is re-fetched from the Gateway. |
 | `AUTH_FLOW_TIMEOUT` | `300` | Maximum seconds to wait for a user to complete OAuth browser consent. |
 | `AUTH_POLL_INTERVAL` | `2.0` | Seconds between Gateway status polls during an OAuth flow. |
@@ -393,6 +400,21 @@ jarviscore nexus test github
 ```
 
 The local stack's own secrets (`NEXUS_ENCRYPTION_KEY`, `NEXUS_STATE_KEY`, `NEXUS_BROKER_API_KEY`) live in `~/.jarviscore/nexus/stack.env` and are read by the broker and gateway containers only. Do not put them in a project `.env`.
+
+### Control and evidence
+
+How provider calls are decided on and recorded. See [Control and Evidence](../concepts/control-and-evidence.md).
+
+| Variable | Default | Description |
+|---|---|---|
+| `CONTROL_MODE` | `report` | `off`: provider calls and other effects are neither decided on nor recorded. `report`: decided and recorded; refused only when beyond what the person the work is for may do (mandate, scopes). `strict`: refused before they happen when policy does not allow them, and refused when their decision cannot be recorded; needs a confined sandbox for model-written code. `JARVISCORE_CONTROL_MODE` overrides it at run time. See [Turning On Control](../guides/control-policy.md). |
+| `CONTROL_POLICY_PATH` | (none) | JSON or YAML file of deployment rules: `deny` rules refuse more; an `allow` rule can lift only the refusal of a mutation that does not come from an integration. `approvals:` decides who may approve; `grounding:` holds request fields to records the runtime read; `effects:` decides on every other effect; `principals:` gives approvers roles; `scopes:` says which operations need which of your organisation's scopes. Full schema: [Control Policy Reference](control-policy.md); check a file with `jarviscore policy check`, list who may do what with `jarviscore policy scopes`. A file that cannot be read refuses every call and every effect. `JARVISCORE_CONTROL_POLICY` overrides it at run time. |
+| `JOURNAL_DIR` | `.jarviscore/journal` | Where the hash-linked journal of decisions, provider calls and other effects is written; `off` writes none (and strict mode then cannot record its decisions). Check it with `jarviscore verify`; `jarviscore policy review` lists what strict mode would refuse; `jarviscore evidence <person>` what was done for someone. `JARVISCORE_JOURNAL_DIR` overrides it at run time. |
+| `JOURNAL_CAPTURE` | `full` | What each agent run keeps for replay: `full` (model calls, gate and tool results, content-addressed beside the journal), `digests` (verifiable, not replayable) or `off`. `JARVISCORE_JOURNAL_CAPTURE` overrides it. See [Replay](../concepts/control-and-evidence.md#replay). |
+| `JOURNAL_CONTENT_DAYS` | `30` | Days replay content is kept after its last use; older content is erased in the background, at most once a day, by processes that record agent runs with `full` capture. `0` keeps it. The journal still verifies; those runs can no longer be replayed. `JARVISCORE_JOURNAL_CONTENT_DAYS` overrides it. |
+| `NEXUS_KEEPALIVE_SECONDS` | `120` | Seconds an idle provider connection is kept for the next call, so calls reuse TLS instead of opening a connection each time. |
+| `APPROVAL_ASSERTION_KEY` | (none) | Key approval assertions are verified with (key id `default`). Your approving backend holds the same key and signs with `control.approvals.sign_assertion` after its own sign-in. |
+| `APPROVAL_ASSERTION_KEYS` | `{}` | JSON map of key id to key, for rotating assertion keys. |
 
 ---
 
@@ -447,17 +469,21 @@ These control how the Kernel allocates context across its OODA turns. You will n
 
 **Tool result observation**
 
-Each tool result is shown to the agent whole, once: in the conversation while it
-is among the agent's recent exchanges, and in the list of recent actions after
-that. Results of the last few turns also stay readable with `read_turn_result`,
-a page at a time. Nothing is cut: older results are released whole, and the
-agent is told why.
+Each tool result is shown to the agent whole, and everything the agent has done in
+a step stays in its conversation for as long as the model's context holds it. How
+much that is comes from the model: its declared context window
+(`LLM_MODEL_CONTEXT_WINDOWS`, or `LLM_DEFAULT_CONTEXT_WINDOW` for a model nobody
+declared), less its output allowance, of which the conversation may fill three
+quarters. Only a step long enough to pass that sees its oldest whole turns leave
+view, and the agent is told a turn or two before. Nothing in view is cut or
+replaced by a pointer. A result that has left view stays readable with
+`read_turn_result`, a page at a time, within a total size.
 
 | Variable | Default | Description |
 |---|---|---|
 | `SUBAGENT_OBSERVATION_LIMIT` | removed | Tool results are no longer clipped; the agent sees each one whole. The setting is ignored. |
-| `SUBAGENT_TURN_RESULT_WINDOW` | `10` | Number of recent tool results kept whole for `read_turn_result`. |
-| `SUBAGENT_TURN_RESULT_BUDGET` | `2000000` | Total characters kept across those results; older results are released whole when exceeded. |
+| `SUBAGENT_TURN_RESULT_WINDOW` | removed | Earlier results are kept by total size alone, however many calls ago they were made. The setting is ignored. |
+| `SUBAGENT_TURN_RESULT_BUDGET` | `2000000` | Total characters of earlier results kept readable with `read_turn_result`; the oldest are released whole when exceeded. |
 | `SUBAGENT_READ_PAGE_LIMIT` | `20000` | Largest page `read_turn_result` returns; each page is shown whole. |
 
 ---
