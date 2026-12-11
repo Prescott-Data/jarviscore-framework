@@ -93,6 +93,12 @@ PROVIDER_META: Dict[str, Dict[str, Any]] = {
     },
 
     # ── NEW ATOMS (candidate — will promote to verified after first successful run) ─
+    "floo": {
+        "category": "devops",
+        "auth_type": "api_key",
+        "status": "candidate",
+        "capabilities": ["deploy", "apps", "status", "hosting"],
+    },
     "gmail": {
         "category": "communication",
         "auth_type": "oauth2",
