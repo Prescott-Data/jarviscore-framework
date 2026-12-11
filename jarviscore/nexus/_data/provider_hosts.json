@@ -112,6 +112,10 @@
     "developers.etsy.com",
     "openapi.etsy.com"
   ],
+  "floo": [
+    "api.getfloo.com",
+    "getfloo.com"
+  ],
   "folk": [
     "api.folk.app",
     "api.folk.app)",
